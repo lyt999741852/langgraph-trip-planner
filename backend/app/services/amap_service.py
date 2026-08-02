@@ -1,20 +1,26 @@
-"""高德地图 MCP 的结构化适配层。"""
+"""高德地图 MCP 的可靠结构化适配层。"""
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import sys
+import time
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
+from threading import Lock
 from typing import Any, Optional
 
 from hello_agents.tools import MCPTool
+from redis import Redis
+from redis.exceptions import RedisError
 
 from ..config import get_settings
 from ..models.schemas import Location, POIInfo, RouteInfo, WeatherInfo
 
 
 class AmapServiceError(RuntimeError):
-    """高德 MCP 调用或响应解析失败。"""
+    """高德 MCP 调用、限流或响应解析失败。"""
 
 
 _amap_mcp_tool: MCPTool | None = None
@@ -26,9 +32,19 @@ def _server_command() -> list[str]:
     return [sys.executable, "-m", "uv", "tool", "run", "amap-mcp-server"]
 
 
+def _ensure_utf8_console() -> None:
+    """HelloAgents MCP diagnostics contain emoji; GBK consoles otherwise raise before a request is sent."""
+    if hasattr(sys.stdout, "reconfigure") and (sys.stdout.encoding or "").lower() != "utf-8":
+        try:
+            sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+        except (OSError, ValueError):
+            pass
+
+
 def get_amap_mcp_tool() -> MCPTool:
     global _amap_mcp_tool
     if _amap_mcp_tool is None:
+        _ensure_utf8_console()
         settings = get_settings()
         if not settings.amap_api_key:
             raise AmapServiceError("AMAP_API_KEY 未配置")
@@ -45,7 +61,7 @@ def get_amap_mcp_tool() -> MCPTool:
 
 
 def extract_json_payload(raw: Any) -> Any:
-    """从 MCP 的文本包装中提取第一个完整 JSON 值。"""
+    """从 MCP 文本包装中提取第一个完整 JSON 值。"""
     if isinstance(raw, (dict, list)):
         return raw
     if raw is None:
@@ -112,57 +128,180 @@ def _find_first_dict(value: Any, candidate_keys: tuple[str, ...]) -> Optional[di
 
 
 class AmapService:
-    """把 MCP 字符串结果转换为后端稳定的数据模型。"""
+    """将 MCP 不稳定的文本响应转为可缓存、可限流的稳定业务模型。"""
 
-    def __init__(self, mcp_tool: MCPTool | None = None):
+    def __init__(self, mcp_tool: MCPTool | None = None, redis_client: Redis | None = None):
+        settings = get_settings()
         self.mcp_tool = mcp_tool or get_amap_mcp_tool()
+        self.timeout_seconds = settings.amap_timeout_seconds
+        self.retry_attempts = settings.amap_retry_attempts
+        self.rate_limit_per_minute = settings.amap_rate_limit_per_minute
+        self.poi_detail_limit = settings.amap_poi_detail_limit
+        self.cache_ttl_seconds = settings.amap_cache_ttl_seconds
+        self._redis = redis_client or self._create_redis_client()
+        self._local_cache: dict[str, tuple[float, Any]] = {}
+        self._cache_lock = Lock()
+
+    @staticmethod
+    def _create_redis_client() -> Redis | None:
+        try:
+            return Redis.from_url(
+                get_settings().redis_url,
+                decode_responses=True,
+                socket_connect_timeout=0.5,
+                socket_timeout=0.8,
+            )
+        except RedisError:
+            return None
 
     def available_tool_names(self) -> list[str]:
         return [tool.name for tool in self.mcp_tool.get_expanded_tools()]
 
-    def _call_tool(self, tool_name: str, arguments: dict[str, Any]) -> Any:
-        raw = self.mcp_tool.run(
-            {"action": "call_tool", "tool_name": tool_name, "arguments": arguments}
+    @staticmethod
+    def _cache_key(tool_name: str, arguments: dict[str, Any]) -> str:
+        raw = json.dumps(arguments, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        digest = hashlib.sha256(f"{tool_name}:{raw}".encode()).hexdigest()
+        return f"trip:amap:cache:{digest}"
+
+    def _cache_get(self, key: str) -> Any | None:
+        now = time.monotonic()
+        with self._cache_lock:
+            cached = self._local_cache.get(key)
+            if cached and cached[0] > now:
+                return cached[1]
+            self._local_cache.pop(key, None)
+        if self._redis is None:
+            return None
+        try:
+            raw = self._redis.get(key)
+            if raw:
+                value = json.loads(raw)
+                with self._cache_lock:
+                    self._local_cache[key] = (now + self.cache_ttl_seconds, value)
+                return value
+        except (RedisError, json.JSONDecodeError):
+            pass
+        return None
+
+    def _cache_set(self, key: str, payload: Any) -> None:
+        with self._cache_lock:
+            self._local_cache[key] = (time.monotonic() + self.cache_ttl_seconds, payload)
+        if self._redis is None:
+            return
+        try:
+            self._redis.set(key, json.dumps(payload, ensure_ascii=False), ex=self.cache_ttl_seconds)
+        except RedisError:
+            return
+
+    def _allow_request(self, tool_name: str) -> bool:
+        """Redis 固定窗口限流；Redis 不可用时降级为本地调用，避免服务整体失效。"""
+        if self._redis is None:
+            return True
+        bucket = int(time.time() // 60)
+        key = f"trip:amap:rate:{tool_name}:{bucket}"
+        try:
+            count = self._redis.incr(key)
+            if count == 1:
+                self._redis.expire(key, 61)
+            return count <= self.rate_limit_per_minute
+        except RedisError:
+            return True
+
+    def _run_with_timeout(self, parameters: dict[str, Any]) -> Any:
+        executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="amap-mcp")
+        future = executor.submit(self.mcp_tool.run, parameters)
+        try:
+            return future.result(timeout=self.timeout_seconds)
+        except FutureTimeout as exc:
+            future.cancel()
+            raise AmapServiceError(f"高德 MCP 在 {self.timeout_seconds}s 内未返回") from exc
+        finally:
+            executor.shutdown(wait=False, cancel_futures=True)
+
+    def _call_tool(
+        self, tool_name: str, arguments: dict[str, Any], *, cacheable: bool = True
+    ) -> Any:
+        cache_key = self._cache_key(tool_name, arguments)
+        if cacheable:
+            cached = self._cache_get(cache_key)
+            if cached is not None:
+                return cached
+
+        last_error: Exception | None = None
+        for attempt in range(self.retry_attempts):
+            if not self._allow_request(tool_name):
+                raise AmapServiceError(f"高德工具 {tool_name} 触发每分钟限流")
+            try:
+                raw = self._run_with_timeout(
+                    {"action": "call_tool", "tool_name": tool_name, "arguments": arguments}
+                )
+                payload = extract_json_payload(raw)
+                if isinstance(payload, dict) and payload.get("error"):
+                    raise AmapServiceError(f"{tool_name} 调用失败：{payload['error']}")
+                if cacheable:
+                    self._cache_set(cache_key, payload)
+                return payload
+            except Exception as exc:
+                last_error = exc
+                if attempt + 1 < self.retry_attempts:
+                    time.sleep(0.25 * (2**attempt))
+        raise AmapServiceError(f"{tool_name} 调用失败，已重试 {self.retry_attempts} 次：{last_error}")
+
+    def _enrich_poi(self, item: dict[str, Any], city: str) -> POIInfo | None:
+        if not item.get("name"):
+            return None
+        detail: dict[str, Any] = {}
+        poi_id = _as_text(item.get("id"))
+        location = _parse_location(item.get("location"))
+        if poi_id and location is None:
+            try:
+                candidate = self._call_tool("maps_search_detail", {"id": poi_id})
+                if isinstance(candidate, dict):
+                    detail = candidate
+                    location = _parse_location(candidate.get("location"))
+            except AmapServiceError:
+                pass
+        if location is None and item.get("address"):
+            try:
+                geo = self._call_tool("maps_geo", {"address": item["address"], "city": city})
+                if isinstance(geo, dict):
+                    geocodes = geo.get("geocodes", [])
+                    location = _parse_location(geocodes[0].get("location")) if geocodes else _parse_location(geo.get("location"))
+            except AmapServiceError:
+                pass
+        if location is None:
+            return None
+
+        merged = {**item, **detail}
+        business = merged.get("business") if isinstance(merged.get("business"), dict) else {}
+        rating = _as_number(business.get("rating", merged.get("rating")), -1)
+        photos: list[str] = []
+        if isinstance(merged.get("photos"), list):
+            for photo in merged["photos"]:
+                url = photo.get("url") if isinstance(photo, dict) else photo
+                if url:
+                    photos.append(str(url))
+        return POIInfo(
+            id=poi_id,
+            name=_as_text(merged.get("name")),
+            type=_as_text(merged.get("type", merged.get("typecode"))),
+            address=_as_text(merged.get("address")),
+            location=location,
+            tel=_as_text(merged.get("tel")) or None,
+            rating=rating if rating >= 0 else None,
+            photos=photos,
         )
-        payload = extract_json_payload(raw)
-        if isinstance(payload, dict) and payload.get("error"):
-            raise AmapServiceError(f"{tool_name} 调用失败：{payload['error']}")
-        return payload
 
     def search_poi(self, keywords: str, city: str, citylimit: bool = True) -> list[POIInfo]:
-        del citylimit  # 当前 MCP 工具不暴露该参数，城市字段本身即限定检索范围。
+        del citylimit
         payload = self._call_tool("maps_text_search", {"keywords": keywords, "city": city})
         raw_pois = payload.get("pois", []) if isinstance(payload, dict) else []
-        pois: list[POIInfo] = []
-        for item in raw_pois:
-            if not isinstance(item, dict):
-                continue
-            location = _parse_location(item.get("location"))
-            if location is None or not item.get("name"):
-                continue
-            business = item.get("business") if isinstance(item.get("business"), dict) else {}
-            rating_value = business.get("rating", item.get("rating"))
-            rating = _as_number(rating_value, -1)
-            photos_value = item.get("photos", [])
-            photos = []
-            if isinstance(photos_value, list):
-                for photo in photos_value:
-                    url = photo.get("url") if isinstance(photo, dict) else photo
-                    if url:
-                        photos.append(str(url))
-            pois.append(
-                POIInfo(
-                    id=_as_text(item.get("id")),
-                    name=_as_text(item.get("name")),
-                    type=_as_text(item.get("type")),
-                    address=_as_text(item.get("address")),
-                    location=location,
-                    tel=_as_text(item.get("tel")) or None,
-                    rating=rating if rating >= 0 else None,
-                    photos=photos,
-                )
-            )
-        return pois
+        candidates = [item for item in raw_pois if isinstance(item, dict)][: self.poi_detail_limit]
+        if not candidates:
+            return []
+        with ThreadPoolExecutor(max_workers=min(4, len(candidates)), thread_name_prefix="amap-poi") as pool:
+            results = list(pool.map(lambda item: self._enrich_poi(item, city), candidates))
+        return [poi for poi in results if poi is not None]
 
     def get_weather(self, city: str) -> list[WeatherInfo]:
         payload = self._call_tool("maps_weather", {"city": city})
@@ -176,24 +315,18 @@ class AmapService:
                         casts.extend(forecast["casts"])
                     elif isinstance(forecast, dict) and forecast.get("date"):
                         casts.append(forecast)
-        weather = []
-        for item in casts:
-            weather.append(
-                WeatherInfo(
-                    date=_as_text(item.get("date")),
-                    day_weather=_as_text(item.get("day_weather", item.get("dayweather"))),
-                    night_weather=_as_text(item.get("night_weather", item.get("nightweather"))),
-                    day_temp=item.get("day_temp", item.get("daytemp", 0)),
-                    night_temp=item.get("night_temp", item.get("nighttemp", 0)),
-                    wind_direction=_as_text(
-                        item.get("wind_direction", item.get("daywind", item.get("nightwind")))
-                    ),
-                    wind_power=_as_text(
-                        item.get("wind_power", item.get("daypower", item.get("nightpower")))
-                    ),
-                )
+        return [
+            WeatherInfo(
+                date=_as_text(item.get("date")),
+                day_weather=_as_text(item.get("day_weather", item.get("dayweather"))),
+                night_weather=_as_text(item.get("night_weather", item.get("nightweather"))),
+                day_temp=item.get("day_temp", item.get("daytemp", 0)),
+                night_temp=item.get("night_temp", item.get("nighttemp", 0)),
+                wind_direction=_as_text(item.get("wind_direction", item.get("daywind", item.get("nightwind")))),
+                wind_power=_as_text(item.get("wind_power", item.get("daypower", item.get("nightpower")))),
             )
-        return weather
+            for item in casts
+        ]
 
     def plan_route(
         self,
@@ -210,7 +343,6 @@ class AmapService:
         }
         if route_type not in tool_map:
             raise AmapServiceError(f"不支持的路线类型：{route_type}")
-
         arguments: dict[str, Any] = {
             "origin_address": origin_address,
             "destination_address": destination_address,
@@ -219,22 +351,18 @@ class AmapService:
             arguments["origin_city"] = origin_city
         if destination_city:
             arguments["destination_city"] = destination_city
-
         payload = self._call_tool(tool_map[route_type], arguments)
         route = _find_first_dict(payload, ("distance", "duration", "cost"))
         if not route:
             raise AmapServiceError("路线响应中没有找到距离与时长")
-
         distance = _as_number(route.get("distance"))
-        duration = int(_as_number(route.get("duration", route.get("cost", {}).get("duration") if isinstance(route.get("cost"), dict) else 0)))
+        cost = route.get("cost", {}) if isinstance(route.get("cost"), dict) else {}
+        duration = int(_as_number(route.get("duration", cost.get("duration", 0))))
         steps = route.get("steps", [])
-        descriptions = []
-        if isinstance(steps, list):
-            descriptions = [
-                _as_text(step.get("instruction", step.get("instruction_road", "")))
-                for step in steps
-                if isinstance(step, dict)
-            ]
+        descriptions = [
+            _as_text(step.get("instruction", step.get("instruction_road", "")))
+            for step in steps if isinstance(step, dict)
+        ] if isinstance(steps, list) else []
         return RouteInfo(
             distance=distance,
             duration=duration,

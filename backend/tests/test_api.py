@@ -56,3 +56,11 @@ def test_stream_api_contract(monkeypatch):
     data_lines = [line[6:] for line in response.text.splitlines() if line.startswith("data: ")]
     events = [json.loads(line) for line in data_lines]
     assert events[-1]["data"]["city"] == "北京"
+
+
+def test_rag_pipeline_contract_is_configuration_only():
+    response = TestClient(app).get("/api/knowledge/pipeline")
+    assert response.status_code == 200
+    payload = response.json()["data"]
+    assert payload["embedding"]["provider"] == "bge"
+    assert payload["embedding"]["configured"] is False

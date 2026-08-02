@@ -17,6 +17,14 @@ class TripRequest(BaseModel):
     accommodation: str = Field(..., description="住宿偏好", examples=["经济型酒店"])
     preferences: list[str] = Field(default_factory=list, description="旅行偏好标签")
     free_text_input: Optional[str] = Field(default="", description="额外要求")
+    user_id: Optional[str] = Field(
+        default=None, min_length=1, max_length=128,
+        description="前端匿名设备标识；用于持久偏好，不包含手机号或身份信息",
+    )
+    conversation_id: Optional[str] = Field(
+        default=None, min_length=1, max_length=128,
+        description="可恢复的匿名多轮会话标识",
+    )
 
     @field_validator("city", "transportation", "accommodation")
     @classmethod
@@ -213,6 +221,25 @@ class TripPlanResponse(BaseModel):
     warnings: list[str] = Field(default_factory=list)
 
 
+class TripVersionCreateRequest(BaseModel):
+    """用户编辑后的可追溯行程版本。"""
+
+    plan: TripPlan
+    note: str = Field(default="", max_length=500)
+
+
+class TravelKnowledgeDocument(BaseModel):
+    """仅接受拥有授权或自行撰写的旅行知识，避免未经授权的网站爬取。"""
+
+    id: Optional[str] = Field(default=None, max_length=128)
+    title: str = Field(..., min_length=1, max_length=200)
+    content: str = Field(..., min_length=20, max_length=20_000)
+    city: str = Field(default="", max_length=80)
+    source_name: str = Field(default="user_upload", max_length=100)
+    source_url: str = Field(default="", max_length=500)
+    license_note: str = Field(default="", max_length=500)
+    tags: list[str] = Field(default_factory=list, max_length=20)
+
 class POIInfo(BaseModel):
     id: str
     name: str
@@ -247,3 +274,24 @@ class ErrorResponse(BaseModel):
     message: str
     error_code: Optional[str] = None
     warnings: list[str] = Field(default_factory=list)
+
+
+class ConversationCreateRequest(BaseModel):
+    user_id: str = Field(..., min_length=1, max_length=128)
+    title: str = Field(default="旅行规划会话", max_length=120)
+
+
+class ConversationMessageCreateRequest(BaseModel):
+    user_id: str = Field(..., min_length=1, max_length=128)
+    role: Literal["user", "assistant", "system"]
+    content: str = Field(..., min_length=1, max_length=4000)
+    metadata: dict[str, object] = Field(default_factory=dict)
+
+
+class FeedbackCreateRequest(BaseModel):
+    user_id: str = Field(..., min_length=1, max_length=128)
+    trip_id: Optional[str] = Field(default=None, max_length=128)
+    rating: int = Field(..., ge=1, le=5)
+    comment: str = Field(default="", max_length=1000)
+    liked_preferences: list[str] = Field(default_factory=list, max_length=20)
+    disliked_preferences: list[str] = Field(default_factory=list, max_length=20)

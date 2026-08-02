@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 import uuid
 from typing import Any, AsyncIterator
 
@@ -21,6 +22,10 @@ from ..models.schemas import (
 )
 from ..services.amap_service import AmapService, AmapServiceError, get_amap_service
 from ..services.llm_service import get_llm
+from ..services.persistence_service import PersistenceService, get_persistence_service
+from ..services.knowledge_service import KnowledgeService, get_knowledge_service
+from ..skills.travel_skills import travel_skill_registry
+from ..services.safety_service import safe_rag_documents
 from .audit import audit_plan, recalculate_budget
 from .parsing import StructuredOutputError, parse_model
 from .state import TripGraphState
@@ -56,24 +61,32 @@ REVISION_PROMPT = """你是旅行规划修订专家。根据审计问题修改�
 
 NODE_PROGRESS = {
     "validate_request": (5, "正在校验旅行需求"),
+    "load_memory": (12, "正在加载偏好记忆"),
     "search_attractions": (20, "正在搜索景点候选"),
     "search_hotels": (20, "正在搜索酒店候选"),
     "query_weather": (20, "正在查询天气"),
+    "retrieve_knowledge": (20, "正在检索授权旅行知识"),
     "synthesize_research": (40, "正在汇总旅行研究资料"),
     "create_plan": (60, "正在生成初步行程"),
     "enrich_plan": (75, "正在计算预算和真实路线"),
     "audit_plan": (85, "正在审计行程可行性"),
     "revise_plan": (90, "正在根据审计意见修订"),
-    "finalize_plan": (100, "旅行计划已完成"),
+    "finalize_plan": (96, "正在整理可审计行程"),
+    "persist_plan": (100, "行程与偏好记忆已保存"),
 }
 
 
 class TripPlanningWorkflow:
     """包含并行研究、规划、审计和条件修订的 LangGraph。"""
 
-    def __init__(self, amap_service: AmapService | None = None, llm: Any | None = None):
+    def __init__(
+        self, amap_service: AmapService | None = None, llm: Any | None = None,
+        persistence: PersistenceService | None = None, knowledge: KnowledgeService | None = None,
+    ):
         self.amap_service = amap_service or get_amap_service()
         self.llm = llm or get_llm()
+        self.persistence = persistence or get_persistence_service()
+        self.knowledge = knowledge or get_knowledge_service()
         self.checkpointer = InMemorySaver()
         self.graph = self._build_graph()
 
@@ -81,26 +94,44 @@ class TripPlanningWorkflow:
         # SimpleAgent 会保存历史；每次节点调用创建新实例可避免跨用户上下文污染。
         return SimpleAgent(name=name, llm=self.llm, system_prompt=system_prompt)
 
+    def _instrument(self, node_name: str, handler):
+        async def wrapped(state: TripGraphState) -> dict[str, Any]:
+            started = time.perf_counter()
+            try:
+                update = await handler(state)
+                event = {"node": node_name, "duration_ms": round((time.perf_counter() - started) * 1000, 2), "success": True}
+                return {**update, "trace_events": [event]}
+            except Exception as exc:
+                event = {"node": node_name, "duration_ms": round((time.perf_counter() - started) * 1000, 2), "success": False, "error_type": type(exc).__name__}
+                # 失败事件保留在异常对象之外无法写入图状态；API 层会记录失败任务。
+                raise
+        return wrapped
+
     def _build_graph(self):
         builder = StateGraph(TripGraphState)
-        builder.add_node("validate_request", self._validate_request)
-        builder.add_node("search_attractions", self._search_attractions)
-        builder.add_node("search_hotels", self._search_hotels)
-        builder.add_node("query_weather", self._query_weather)
-        builder.add_node("synthesize_research", self._synthesize_research)
-        builder.add_node("create_plan", self._create_plan)
-        builder.add_node("enrich_plan", self._enrich_plan)
-        builder.add_node("audit_plan", self._audit_plan)
-        builder.add_node("revise_plan", self._revise_plan)
-        builder.add_node("finalize_plan", self._finalize_plan)
+        builder.add_node("validate_request", self._instrument("validate_request", self._validate_request))
+        builder.add_node("load_memory", self._instrument("load_memory", self._load_memory))
+        builder.add_node("search_attractions", self._instrument("search_attractions", self._search_attractions))
+        builder.add_node("search_hotels", self._instrument("search_hotels", self._search_hotels))
+        builder.add_node("query_weather", self._instrument("query_weather", self._query_weather))
+        builder.add_node("retrieve_knowledge", self._instrument("retrieve_knowledge", self._retrieve_knowledge))
+        builder.add_node("synthesize_research", self._instrument("synthesize_research", self._synthesize_research))
+        builder.add_node("create_plan", self._instrument("create_plan", self._create_plan))
+        builder.add_node("enrich_plan", self._instrument("enrich_plan", self._enrich_plan))
+        builder.add_node("audit_plan", self._instrument("audit_plan", self._audit_plan))
+        builder.add_node("revise_plan", self._instrument("revise_plan", self._revise_plan))
+        builder.add_node("finalize_plan", self._instrument("finalize_plan", self._finalize_plan))
+        builder.add_node("persist_plan", self._instrument("persist_plan", self._persist_plan))
 
         builder.add_edge(START, "validate_request")
+        builder.add_edge("validate_request", "load_memory")
         # 三个外部数据节点在同一个 superstep 中并行执行。
-        builder.add_edge("validate_request", "search_attractions")
-        builder.add_edge("validate_request", "search_hotels")
-        builder.add_edge("validate_request", "query_weather")
+        builder.add_edge("load_memory", "search_attractions")
+        builder.add_edge("load_memory", "search_hotels")
+        builder.add_edge("load_memory", "query_weather")
+        builder.add_edge("load_memory", "retrieve_knowledge")
         builder.add_edge(
-            ["search_attractions", "search_hotels", "query_weather"],
+            ["search_attractions", "search_hotels", "query_weather", "retrieve_knowledge"],
             "synthesize_research",
         )
         builder.add_edge("synthesize_research", "create_plan")
@@ -112,7 +143,8 @@ class TripPlanningWorkflow:
             {"finalize": "finalize_plan", "revise": "revise_plan"},
         )
         builder.add_edge("revise_plan", "enrich_plan")
-        builder.add_edge("finalize_plan", END)
+        builder.add_edge("finalize_plan", "persist_plan")
+        builder.add_edge("persist_plan", END)
         return builder.compile(checkpointer=self.checkpointer)
 
     async def _validate_request(self, state: TripGraphState) -> dict[str, Any]:
@@ -121,6 +153,32 @@ class TripPlanningWorkflow:
         validated = TripRequest.model_validate(request)
         return {"request": validated, "revision_count": 0, "status": "running"}
 
+    async def _load_memory(self, state: TripGraphState) -> dict[str, Any]:
+        request = state["request"]
+        profile, conversation_context = await asyncio.gather(
+            self.persistence.get_profile(request.user_id),
+            self.persistence.get_conversation_context(request.conversation_id, request.user_id),
+        )
+        return {
+            "user_profile": profile,
+            "conversation_context": conversation_context,
+            "skill_context": travel_skill_registry.as_context(request),
+        }
+
+    async def _retrieve_knowledge(self, state: TripGraphState) -> dict[str, Any]:
+        request = state["request"]
+        query = " ".join([request.city, *request.preferences, request.free_text_input or ""]).strip()
+        documents = await self.knowledge.search(query, city=request.city)
+        safe_documents = safe_rag_documents(documents)
+        result: dict[str, Any] = {"rag_documents": safe_documents}
+        if len(safe_documents) != len(documents):
+            result["warnings"] = ["已过滤疑似提示注入的知识库内容"]
+        if safe_documents:
+            result["sources"] = [DataSource(
+                provider="elasticsearch", kind="authorized_knowledge", query=query,
+                item_count=len(safe_documents),
+            )]
+        return result
     async def _search_attractions(self, state: TripGraphState) -> dict[str, Any]:
         request = state["request"]
         keywords = request.preferences or ["旅游景点"]
@@ -208,6 +266,10 @@ class TripPlanningWorkflow:
             "attractions": [item.model_dump() for item in attractions],
             "hotels": [item.model_dump() for item in state.get("hotel_candidates", [])],
             "weather": [item.model_dump() for item in state.get("weather_info", [])],
+            "user_profile": state.get("user_profile", {}),
+            "conversation_context": state.get("conversation_context", []),
+            "skill_context": state.get("skill_context", {}),
+            "authorized_knowledge": state.get("rag_documents", []),
         }
         agent = self._new_agent("旅行研究员", RESEARCH_PROMPT)
         try:
@@ -233,6 +295,10 @@ class TripPlanningWorkflow:
                 item.model_dump() for item in state.get("hotel_candidates", [])
             ],
             "weather": [item.model_dump() for item in state.get("weather_info", [])],
+            "user_profile": state.get("user_profile", {}),
+            "conversation_context": state.get("conversation_context", []),
+            "skill_context": state.get("skill_context", {}),
+            "authorized_knowledge": state.get("rag_documents", []),
             "output_schema": TripPlan.model_json_schema(),
         }
         return json.dumps(payload, ensure_ascii=False)
@@ -380,21 +446,50 @@ class TripPlanningWorkflow:
             "status": "completed" if report.passed and not warnings else "degraded",
         }
 
+    async def _persist_plan(self, state: TripGraphState) -> dict[str, Any]:
+        metadata = state.get("metadata", {})
+        trip_id = str(metadata.get("trip_id", ""))
+        saved = False
+        if trip_id and state.get("final_plan"):
+            saved = await self.persistence.save_trip(
+                trip_id=trip_id,
+                user_id=state["request"].user_id,
+                request=state["request"].model_dump(mode="json"),
+                plan=state["final_plan"].model_dump(mode="json"),
+                status=state.get("status", "completed"),
+            )
+        if saved:
+            await self.persistence.save_workflow_trace(
+                trip_id, state["request"].user_id, state.get("trace_events", []), state.get("status", "completed")
+            )
+            plan = state["final_plan"]
+            await self.persistence.append_conversation_message(
+                state["request"].conversation_id,
+                state["request"].user_id,
+                "assistant",
+                f"已生成 {plan.city} 行程：{plan.overall_suggestions}",
+                {"trip_id": trip_id, "status": state.get("status", "completed")},
+            )
+        warnings = [] if saved else ["持久化基础设施不可用，本次行程仅保留在当前会话。"]
+        return {"warnings": warnings, "metadata": {**metadata, "persisted": saved}}
+
     @staticmethod
-    def initial_state(request: TripRequest) -> TripGraphState:
+    def initial_state(request: TripRequest, trip_id: str = "") -> TripGraphState:
         return {
             "request": request,
             "sources": [],
             "warnings": [],
             "errors": [],
+            "trace_events": [],
             "revision_count": 0,
             "status": "pending",
+            "metadata": {"trip_id": trip_id},
         }
 
     async def run(self, request: TripRequest, trip_id: str | None = None) -> TripGraphState:
         thread_id = trip_id or str(uuid.uuid4())
         config = {"configurable": {"thread_id": thread_id}}
-        return await self.graph.ainvoke(self.initial_state(request), config=config)
+        return await self.graph.ainvoke(self.initial_state(request, thread_id), config=config)
 
     async def stream(
         self, request: TripRequest, trip_id: str | None = None
@@ -403,9 +498,11 @@ class TripPlanningWorkflow:
         config = {"configurable": {"thread_id": thread_id}}
         yield {"event": "started", "trip_id": thread_id, "progress": 0, "message": "规划任务已创建"}
         async for update in self.graph.astream(
-            self.initial_state(request), config=config, stream_mode="updates"
+            self.initial_state(request, thread_id), config=config, stream_mode="updates"
         ):
             for node_name, node_update in update.items():
+                if node_name == "persist_plan":
+                    continue
                 progress, message = NODE_PROGRESS.get(node_name, (0, node_name))
                 event: dict[str, Any] = {
                     "event": "progress",

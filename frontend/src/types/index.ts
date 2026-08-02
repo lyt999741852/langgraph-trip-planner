@@ -119,6 +119,8 @@ export interface TripFormData {
   accommodation: string
   preferences: string[]
   free_text_input: string
+  user_id?: string
+  conversation_id?: string
 }
 
 export interface TripPlanResponse {

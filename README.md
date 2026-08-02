@@ -2,26 +2,30 @@
 
 一个基于 HelloAgents、LangGraph、高德地图 MCP、FastAPI 和 Vue 3 的可审计旅行规划系统。
 
-当前版本已经完成第一、第二阶段重构：外部数据结构化、业务校验、真实 LangGraph 编排、并行研究、规划审计闭环和 SSE 真实进度。系统不再在上游失败时返回伪造景点；缺少可信 POI 时会明确停止生成。
+当前版本已完成第一至第四阶段的核心工程化改造：真实 LangGraph 编排、并行研究、规划审计闭环、SSE 真实进度、MongoDB 偏好/行程版本记忆、Redis 任务状态，以及 Elasticsearch 授权知识检索与来源治理。系统不再在上游失败时返回伪造景点；缺少可信 POI 时会明确停止生成。
 
 ## 核心架构
 
 ```mermaid
 flowchart TD
     START --> validate_request
-    validate_request --> search_attractions
-    validate_request --> search_hotels
-    validate_request --> query_weather
+    validate_request --> load_memory
+    load_memory --> search_attractions
+    load_memory --> search_hotels
+    load_memory --> query_weather
+    load_memory --> retrieve_knowledge
     search_attractions --> synthesize_research
     search_hotels --> synthesize_research
     query_weather --> synthesize_research
+    retrieve_knowledge --> synthesize_research
     synthesize_research --> create_plan
     create_plan --> enrich_plan
     enrich_plan --> audit_plan
     audit_plan -->|通过或达到修订上限| finalize_plan
     audit_plan -->|存在高危问题| revise_plan
     revise_plan --> enrich_plan
-    finalize_plan --> END
+    finalize_plan --> persist_plan
+    persist_plan --> END
 ```
 
 角色划分：
@@ -34,8 +38,8 @@ flowchart TD
 ## 已实现能力
 
 - 真实 `StateGraph`、节点、边、并行 fan-out/fan-in 和条件修订循环；
-- LangGraph `InMemorySaver` 线程级 Checkpoint；
-- 景点、酒店、天气三个外部数据节点并行运行；
+- LangGraph `InMemorySaver` 线程级 Checkpoint；`MongoDB` 持久化用户偏好、行程和版本历史；
+- 景点、酒店、天气、授权知识检索四个 I/O 节点 fan-out/fan-in 并行运行；
 - 高德 MCP 文本响应的 JSON 提取和 Pydantic 结构化解析；
 - POI、天气、地理编码、路线查询适配器；
 - 日期跨度、经纬度、行程连续性和数据类型校验；
@@ -44,7 +48,10 @@ flowchart TD
 - 确定性审计 + Auditor Agent，最多自动修订两次；
 - 数据来源、查询时间、条目数量和降级警告；
 - SSE 返回 LangGraph 真实节点进度；
-- 前端展示降级警告和数据来源；
+- Redis 保存 SSE 规划任务状态（24 小时 TTL），前端匿名 ID 关联偏好记忆；
+- Elasticsearch 提供仅限授权内容的文档写入、检索与来源治理能力；
+- Skill Registry 将无障碍、亲子、过敏/忌口与预算偏好转换为规划约束和审计提示；
+- 前端展示降级警告和数据来源，并能将编辑后的行程写为可追溯版本；
 - 原同步响应接口继续兼容。
 
 ## 项目结构
@@ -80,7 +87,20 @@ AMAP_API_KEY=...
 ```dotenv
 VITE_API_BASE_URL=http://localhost:8000
 VITE_AMAP_WEB_JS_KEY=...
+VITE_AMAP_SECURITY_JS_CODE=...
 ```
+
+## 本地基础设施（阶段三）
+
+```bash
+docker compose -f docker-compose.infrastructure.yml up -d
+```
+
+- MongoDB：`localhost:27017`，用户偏好、行程、版本历史；
+- Redis：`localhost:6379`，SSE 任务状态，默认 24 小时过期；
+- Elasticsearch：`localhost:9200`，只接收已获授权或用户自行导入的攻略内容。
+
+基础设施不可用时，计划生成仍可运行，但 API 会明确标记记忆、版本或检索功能未启用。
 
 ## 启动
 
@@ -107,6 +127,9 @@ npm run dev
 - `POST /api/trip/plan`：等待工作流完成后返回计划；
 - `POST /api/trip/plan/stream`：SSE 流式返回节点进度和最终计划；
 - `GET /api/trip/health`：返回图节点和 MCP 工具清单；
+- `GET /api/trip/{trip_id}`、`GET/POST /api/trip/{trip_id}/versions`：读取行程及版本历史、保存编辑版本；
+- `GET /api/trip/tasks/{trip_id}`：读取 Redis 中的规划任务状态；
+- `POST /api/knowledge/documents`、`GET /api/knowledge/search`：写入与检索授权旅行知识；
 - `GET /api/map/poi`：结构化 POI 查询；
 - `GET /api/map/weather`：结构化天气查询；
 - `POST /api/map/route`：结构化路线规划；
@@ -133,13 +156,14 @@ npm run build
 - Planner 只能选择候选池中的地点；
 - 价格未知时使用 0，并提示用户核实，不编造实时价格。
 
-## 后续阶段
 
-第三阶段计划引入：
+## 阶段五至七：可靠性、记忆与可观测性
 
-- MongoDB：用户画像、历史计划、反馈和长期记忆；
-- Elasticsearch：旅行攻略的关键词/向量混合检索与来源过滤；
-- Redis：任务状态、SSE 事件、缓存、限流和分布式队列；
-- RAG：官方文旅资料、用户导入攻略和合规授权内容；
-- Skills：亲子游、老年游、无障碍、预算旅行等按需策略包；
-- 全链路评测：Schema 通过率、路线可行率、引用覆盖率和 P95 延迟。
+- 高德 MCP 适配层会用 `maps_search_detail` 补齐文本搜索缺失的 POI 坐标；实际工具调用受 Redis 缓存、超时、指数重试和固定窗口限流保护。
+- 匿名 `user_id + conversation_id` 支持多轮会话；MongoDB 保存偏好、消息、行程、版本和反馈，后续规划只读取同一用户的最近上下文。`DELETE /api/memory/profiles/{user_id}` 可删除该用户的持久数据。
+- 每个 LangGraph 节点记录耗时和结果；`GET /api/observability/traces/{trip_id}` 查看单次 trace，`GET /api/observability/summary` 查看聚合 P95、节点次数和失败数。
+- 前端地图支持按天筛选、路线方向线和可配置的高德样式；需使用独立的 Web JS Key，不能复用 Web 服务 Key。
+
+## 知识增强能力
+
+系统通过 Elasticsearch 管理已授权的旅行知识，提供来源校验、文档治理、分层切分与检索策略配置，并在规划工作流中将检索结果作为带来源的参考信息使用。

@@ -216,6 +216,24 @@ const loading = ref(false)
 const loadingProgress = ref(0)
 const loadingStatus = ref('')
 
+const getOrCreateUserId = () => {
+  const key = 'tripPlannerUserId'
+  const existing = localStorage.getItem(key)
+  if (existing) return existing
+  const created = crypto.randomUUID()
+  localStorage.setItem(key, created)
+  return created
+}
+
+const getOrCreateConversationId = () => {
+  const key = 'tripPlannerConversationId'
+  const existing = sessionStorage.getItem(key)
+  if (existing) return existing
+  const created = crypto.randomUUID()
+  sessionStorage.setItem(key, created)
+  return created
+}
+
 const formData = reactive<Omit<TripFormData, 'start_date' | 'end_date'> & { start_date: Dayjs | null; end_date: Dayjs | null }>({
   city: '',
   start_date: null,
@@ -262,7 +280,9 @@ const handleSubmit = async () => {
       transportation: formData.transportation,
       accommodation: formData.accommodation,
       preferences: formData.preferences,
-      free_text_input: formData.free_text_input
+      free_text_input: formData.free_text_input,
+      user_id: getOrCreateUserId(),
+      conversation_id: getOrCreateConversationId()
     }
 
     const response = await generateTripPlanStream(requestData, event => {
@@ -277,6 +297,7 @@ const handleSubmit = async () => {
 
     if (response.success && response.data) {
       sessionStorage.setItem('tripPlan', JSON.stringify(response.data))
+      if (response.trip_id) sessionStorage.setItem('tripId', response.trip_id)
       if (response.status === 'degraded') {
         message.warning(response.warnings?.[0] || '计划已生成，但部分外部数据发生降级')
       } else {

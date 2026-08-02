@@ -102,6 +102,16 @@
         </a-card>
 
         <!-- 顶部信息区:左侧概览+预算,右侧地图 -->
+        <a-card title="行程反馈" :bordered="false" class="audit-card">
+          <a-space wrap>
+            <span>本次规划是否符合预期？</span>
+            <a-rate v-model:value="feedbackRating" :disabled="feedbackSubmitted" />
+            <a-button type="primary" :disabled="!feedbackRating || feedbackSubmitted" @click="submitFeedback">
+              {{ feedbackSubmitted ? '反馈已记录' : '提交反馈' }}
+            </a-button>
+          </a-space>
+        </a-card>
+
         <div class="top-info-section">
           <!-- 左侧:行程概览和预算明细 -->
           <div class="left-info">
@@ -149,7 +159,16 @@
           <!-- 右侧:地图 -->
           <div class="right-map">
             <a-card id="map" title="📍 景点地图" :bordered="false" class="map-card">
-              <div id="amap-container" style="width: 100%; height: 100%"></div>
+              <div class="map-toolbar">
+                <span>查看：</span>
+                <a-select v-model:value="mapDay" size="small" style="width: 110px" @change="refreshMap">
+                  <a-select-option value="all">全部天数</a-select-option>
+                  <a-select-option v-for="day in tripPlan.days" :key="day.day_index" :value="day.day_index">
+                    第 {{ day.day_index + 1 }} 天
+                  </a-select-option>
+                </a-select>
+              </div>
+              <div id="amap-container" style="width: 100%; height: calc(100% - 36px)"></div>
             </a-card>
           </div>
         </div>
@@ -386,6 +405,7 @@ import AMapLoader from '@amap/amap-jsapi-loader'
 import html2canvas from 'html2canvas'
 import jsPDF from 'jspdf'
 import type { TripPlan } from '@/types'
+import { recordTripFeedback, saveTripVersion } from '@/services/api'
 
 const router = useRouter()
 const tripPlan = ref<TripPlan | null>(null)
@@ -393,8 +413,12 @@ const editMode = ref(false)
 const originalPlan = ref<TripPlan | null>(null)
 const attractionPhotos = ref<Record<string, string>>({})
 const activeSection = ref('overview')
-const activeDays = ref<number[]>([0]) // 默认展开第一天
+const activeDays = ref<number[]>([0])
+const feedbackRating = ref(0)
+const feedbackSubmitted = ref(false)
+const mapDay = ref<number | 'all'>('all') // 默认展开第一天
 let map: any = null
+let amapSdk: any = null
 
 onMounted(async () => {
   const data = sessionStorage.getItem('tripPlan')
@@ -430,24 +454,43 @@ const toggleEditMode = () => {
 }
 
 // 保存修改
-const saveChanges = () => {
+const saveChanges = async () => {
+  if (!tripPlan.value) return
   editMode.value = false
-  // 更新sessionStorage
-  if (tripPlan.value) {
-    sessionStorage.setItem('tripPlan', JSON.stringify(tripPlan.value))
+  sessionStorage.setItem('tripPlan', JSON.stringify(tripPlan.value))
+  const tripId = sessionStorage.getItem('tripId')
+  if (tripId) {
+    try {
+      await saveTripVersion(tripId, tripPlan.value, '用户在前端编辑行程')
+      message.success('修改已保存为可追溯版本')
+    } catch (error: any) {
+      message.warning(error.message || '本地修改已保存，但版本库暂不可用')
+    }
+  } else {
+    message.success('修改已保存到当前会话')
   }
-  message.success('修改已保存')
 
-  // 重新初始化地图以反映更改
-  if (map) {
-    map.destroy()
-  }
-  nextTick(() => {
-    initMap()
-  })
+  if (map) map.destroy()
+  nextTick(() => initMap())
 }
 
 // 取消编辑
+const submitFeedback = async () => {
+  const userId = localStorage.getItem('tripPlannerUserId')
+  if (!userId || !feedbackRating.value) return
+  try {
+    await recordTripFeedback({
+      user_id: userId,
+      trip_id: sessionStorage.getItem('tripId') || undefined,
+      rating: feedbackRating.value
+    })
+    feedbackSubmitted.value = true
+    message.success('反馈已用于优化后续偏好')
+  } catch (error: any) {
+    message.warning(error.message || '反馈暂未保存')
+  }
+}
+
 const cancelEdit = () => {
   if (originalPlan.value) {
     tripPlan.value = JSON.parse(JSON.stringify(originalPlan.value))
@@ -859,20 +902,25 @@ const exportAsPDF = async () => {
 // 初始化地图
 const initMap = async () => {
   try {
+    window._AMapSecurityConfig = {
+      securityJsCode: import.meta.env.VITE_AMAP_SECURITY_JS_CODE || ''
+    }
     const AMap = await AMapLoader.load({
       key: import.meta.env.VITE_AMAP_WEB_JS_KEY,  // 高德地图Web端(JS API) Key
       version: '2.0',
       plugins: ['AMap.Marker', 'AMap.Polyline', 'AMap.InfoWindow']
     })
 
+    amapSdk = AMap
+
     // 创建地图实例
     map = new AMap.Map('amap-container', {
       zoom: 12,
       center: [116.397128, 39.916527], // 默认中心点(北京)
-      viewMode: '3D'
+      viewMode: '3D',
+      mapStyle: import.meta.env.VITE_AMAP_MAP_STYLE || 'amap://styles/whitesmoke'
     })
 
-    // 添加景点标记
     addAttractionMarkers(AMap)
 
     message.success('地图加载成功')
@@ -880,6 +928,12 @@ const initMap = async () => {
     console.error('地图加载失败:', error)
     message.error('地图加载失败')
   }
+}
+
+const refreshMap = () => {
+  if (!map || !amapSdk) return
+  map.clearMap()
+  addAttractionMarkers(amapSdk)
 }
 
 // 添加景点标记
@@ -890,12 +944,12 @@ const addAttractionMarkers = (AMap: any) => {
   const allAttractions: any[] = []
 
   // 收集所有景点
-  tripPlan.value.days.forEach((day, dayIndex) => {
+  tripPlan.value.days.filter(day => mapDay.value === 'all' || day.day_index === mapDay.value).forEach((day) => {
     day.attractions.forEach((attraction, attrIndex) => {
       if (attraction.location && attraction.location.longitude && attraction.location.latitude) {
         allAttractions.push({
           ...attraction,
-          dayIndex,
+          dayIndex: day.day_index,
           attrIndex
         })
       }
@@ -1205,6 +1259,15 @@ const drawRoutes = (AMap: any, attractions: any[]) => {
   gap: 20px;
 }
 
+
+.map-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 32px;
+  color: #666;
+  font-size: 13px;
+}
 .right-map {
   flex: 1;
 }

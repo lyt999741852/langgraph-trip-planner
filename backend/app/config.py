@@ -33,10 +33,36 @@ class Settings(BaseSettings):
 
     # 高德地图API配置
     amap_api_key: str = ""
+    amap_timeout_seconds: float = 15.0
+    amap_retry_attempts: int = 2
+    amap_rate_limit_per_minute: int = 50
+    amap_cache_ttl_seconds: int = 3600
+    amap_poi_detail_limit: int = 6
 
     # Unsplash API配置
     unsplash_access_key: str = ""
     unsplash_secret_key: str = ""
+
+    # 本地基础设施（第三阶段：记忆、任务状态、RAG）
+    mongodb_url: str = "mongodb://localhost:27017"
+    mongodb_database: str = "trip_planner"
+    redis_url: str = "redis://localhost:6379/0"
+    elasticsearch_url: str = "http://localhost:9200"
+    elasticsearch_index: str = "travel_knowledge"
+
+    # RAG 配置：仅定义可审计管线，不在未授权文档上执行入库或模型推理
+    rag_enabled: bool = False
+    rag_chunking_strategy: str = "parent_child"
+    rag_chunk_size: int = 800
+    rag_chunk_overlap: int = 120
+    rag_parent_chunk_size: int = 2400
+    rag_embedding_model: str = "BAAI/bge-m3"
+    rag_retrieval_mode: str = "hybrid"
+    rag_keyword_weight: float = 0.35
+    rag_vector_weight: float = 0.65
+    rag_retrieval_top_k: int = 20
+    rag_reranker_model: str = "BAAI/bge-reranker-v2-m3"
+    rag_rerank_top_n: int = 5
 
     # LLM配置 (从环境变量读取,由HelloAgents管理)
     openai_api_key: str = ""
@@ -97,6 +123,9 @@ def print_config():
     print(f"版本: {settings.app_version}")
     print(f"服务器: {settings.host}:{settings.port}")
     print(f"高德地图API Key: {'已配置' if settings.amap_api_key else '未配置'}")
+    print(f"MongoDB: {settings.mongodb_url}")
+    print(f"Redis: {settings.redis_url}")
+    print(f"Elasticsearch: {settings.elasticsearch_url}/{settings.elasticsearch_index}")
 
     # 检查LLM配置
     llm_api_key = os.getenv("LLM_API_KEY") or os.getenv("OPENAI_API_KEY")

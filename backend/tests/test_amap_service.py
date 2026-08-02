@@ -1,4 +1,6 @@
 from types import SimpleNamespace
+from uuid import uuid4
+import json
 
 from app.services.amap_service import AmapService, extract_json_payload
 
@@ -49,3 +51,32 @@ def test_amap_service_parses_poi_weather_and_route():
     assert route.distance == 1250
     assert route.duration == 900
     assert "到达终点" in route.description
+
+
+class DetailOnlyMCPTool:
+    def __init__(self):
+        self.calls = []
+        self.poi_id = f"P{uuid4().hex}"
+
+    def get_expanded_tools(self):
+        return [SimpleNamespace(name="maps_text_search")]
+
+    def run(self, parameters):
+        self.calls.append(parameters["tool_name"])
+        if parameters["tool_name"] == "maps_text_search":
+            return json.dumps({"pois": [{"id": self.poi_id, "name": "无坐标景点", "address": "北京市东城区"}]})
+        if parameters["tool_name"] == "maps_search_detail":
+            return json.dumps({"id": self.poi_id, "name": "无坐标景点", "location": "116.40,39.90", "address": "北京市东城区"})
+        raise AssertionError(parameters["tool_name"])
+
+
+def test_text_search_enriches_missing_location_and_caches_result():
+    tool = DetailOnlyMCPTool()
+    service = AmapService(tool, redis_client=None)
+    keyword = f"测试-{uuid4()}"
+    first = service.search_poi(keyword, "北京")
+    second = service.search_poi(keyword, "北京")
+    assert first[0].location.longitude == 116.40
+    assert second[0].id == tool.poi_id
+    assert tool.calls.count("maps_text_search") == 1
+    assert tool.calls.count("maps_search_detail") == 1
