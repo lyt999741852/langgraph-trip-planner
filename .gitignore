@@ -1,0 +1,27 @@
+# Secrets and local configuration
+**/.env
+**/.env.*
+!**/.env.example
+
+# Python
+**/__pycache__/
+**/*.py[cod]
+**/.pytest_cache/
+**/.coverage
+**/htmlcov/
+**/.venv/
+**/venv/
+**/*.egg-info/
+
+# Node / frontend build
+**/node_modules/
+frontend/dist/
+frontend/dist-ssr/
+
+# Logs and local tooling
+*.log
+.vscode/
+.idea/
+.codex/
+.DS_Store
+Thumbs.db
