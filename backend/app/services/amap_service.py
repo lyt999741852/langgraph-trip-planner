@@ -24,6 +24,7 @@ class AmapServiceError(RuntimeError):
 
 
 _amap_mcp_tool: MCPTool | None = None
+_amap_mcp_lock = Lock()
 _amap_service: "AmapService | None" = None
 
 
@@ -42,23 +43,39 @@ def _ensure_utf8_console() -> None:
 
 
 def get_amap_mcp_tool() -> MCPTool:
+    """Create the MCP client outside FastAPI's running event loop."""
     global _amap_mcp_tool
-    if _amap_mcp_tool is None:
+    if _amap_mcp_tool is not None:
+        return _amap_mcp_tool
+
+    with _amap_mcp_lock:
+        if _amap_mcp_tool is not None:
+            return _amap_mcp_tool
+
         _ensure_utf8_console()
         settings = get_settings()
         if not settings.amap_api_key:
             raise AmapServiceError("AMAP_API_KEY 未配置")
-        _amap_mcp_tool = MCPTool(
-            name="amap",
-            description="高德地图 MCP 服务",
-            server_command=_server_command(),
-            env={"AMAP_MAPS_API_KEY": settings.amap_api_key},
-            auto_expand=True,
-        )
-        if not _amap_mcp_tool.get_expanded_tools():
-            raise AmapServiceError("高德 MCP 服务已启动，但没有发现可用工具")
-    return _amap_mcp_tool
 
+        def create_tool() -> MCPTool:
+            return MCPTool(
+                name="amap",
+                description="高德地图 MCP 服务",
+                server_command=_server_command(),
+                env={"AMAP_MAPS_API_KEY": settings.amap_api_key},
+                auto_expand=True,
+            )
+
+        # MCPTool discovers tools during construction.  Running that work in a
+        # dedicated thread avoids HelloAgents nesting an event loop inside an
+        # active FastAPI request loop on Windows.
+        with ThreadPoolExecutor(max_workers=1, thread_name_prefix="amap-init") as executor:
+            candidate = executor.submit(create_tool).result()
+
+        if not candidate.get_expanded_tools():
+            raise AmapServiceError("高德 MCP 服务已启动，但没有发现可用工具")
+        _amap_mcp_tool = candidate
+        return _amap_mcp_tool
 
 def extract_json_payload(raw: Any) -> Any:
     """从 MCP 文本包装中提取第一个完整 JSON 值。"""
