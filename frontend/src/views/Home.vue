@@ -87,6 +87,27 @@
               </a-form-item>
             </a-col>
           </a-row>
+          <a-row :gutter="24" style="margin-top: 12px">
+            <a-col :span="8">
+              <a-form-item name="traveler_count" label="出行人数">
+                <a-input-number v-model:value="formData.traveler_count" :min="1" :max="20" size="large" style="width: 100%" />
+              </a-form-item>
+            </a-col>
+            <a-col :span="8">
+              <a-form-item name="budget_total" label="总预算上限（元）">
+                <a-input-number v-model:value="formData.budget_total" :min="0" :max="1000000" size="large" style="width: 100%" placeholder="可选" />
+              </a-form-item>
+            </a-col>
+            <a-col :span="8">
+              <a-form-item name="pace" label="行程节奏">
+                <a-select v-model:value="formData.pace" size="large">
+                  <a-select-option value="relaxed">宽松</a-select-option>
+                  <a-select-option value="balanced">均衡</a-select-option>
+                  <a-select-option value="intensive">紧凑</a-select-option>
+                </a-select>
+              </a-form-item>
+            </a-col>
+          </a-row>
         </div>
 
         <!-- 第二步:偏好设置 -->
@@ -206,15 +227,45 @@
 <script setup lang="ts">
 import { ref, reactive, watch } from 'vue'
 import { useRouter } from 'vue-router'
-import { message } from 'ant-design-vue'
+import {
+  Button, Card, Checkbox, CheckboxGroup, Col, DatePicker, Form, FormItem,
+  Input, InputNumber, Progress, Row, Select, SelectOption, Textarea, message
+} from 'ant-design-vue'
 import { generateTripPlanStream } from '@/services/api'
 import type { TripFormData } from '@/types'
 import type { Dayjs } from 'dayjs'
+
+defineOptions({
+  components: {
+    AButton: Button, ACard: Card, ACheckbox: Checkbox, ACheckboxGroup: CheckboxGroup,
+    ACol: Col, ADatePicker: DatePicker, AForm: Form, AFormItem: FormItem,
+    AInput: Input, AInputNumber: InputNumber, AProgress: Progress, ARow: Row,
+    ASelect: Select, ASelectOption: SelectOption, ATextarea: Textarea
+  }
+})
 
 const router = useRouter()
 const loading = ref(false)
 const loadingProgress = ref(0)
 const loadingStatus = ref('')
+
+const getOrCreateUserId = () => {
+  const key = 'tripPlannerUserId'
+  const existing = localStorage.getItem(key)
+  if (existing) return existing
+  const created = crypto.randomUUID()
+  localStorage.setItem(key, created)
+  return created
+}
+
+const getOrCreateConversationId = () => {
+  const key = 'tripPlannerConversationId'
+  const existing = sessionStorage.getItem(key)
+  if (existing) return existing
+  const created = crypto.randomUUID()
+  sessionStorage.setItem(key, created)
+  return created
+}
 
 const formData = reactive<Omit<TripFormData, 'start_date' | 'end_date'> & { start_date: Dayjs | null; end_date: Dayjs | null }>({
   city: '',
@@ -224,7 +275,10 @@ const formData = reactive<Omit<TripFormData, 'start_date' | 'end_date'> & { star
   transportation: '公共交通',
   accommodation: '经济型酒店',
   preferences: [],
-  free_text_input: ''
+  free_text_input: '',
+  traveler_count: 1,
+  budget_total: undefined,
+  pace: 'balanced'
 })
 
 // 监听日期变化,自动计算旅行天数
@@ -262,7 +316,12 @@ const handleSubmit = async () => {
       transportation: formData.transportation,
       accommodation: formData.accommodation,
       preferences: formData.preferences,
-      free_text_input: formData.free_text_input
+      free_text_input: formData.free_text_input,
+      traveler_count: formData.traveler_count,
+      budget_total: formData.budget_total,
+      pace: formData.pace,
+      user_id: getOrCreateUserId(),
+      conversation_id: getOrCreateConversationId()
     }
 
     const response = await generateTripPlanStream(requestData, event => {
@@ -277,6 +336,7 @@ const handleSubmit = async () => {
 
     if (response.success && response.data) {
       sessionStorage.setItem('tripPlan', JSON.stringify(response.data))
+      if (response.trip_id) sessionStorage.setItem('tripId', response.trip_id)
       if (response.status === 'degraded') {
         message.warning(response.warnings?.[0] || '计划已生成，但部分外部数据发生降级')
       } else {

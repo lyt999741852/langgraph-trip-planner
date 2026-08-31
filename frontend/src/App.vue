@@ -3,20 +3,25 @@
     <a-layout style="min-height: 100vh">
       <a-layout-header style="background: #001529; padding: 0 50px">
         <div style="color: white; font-size: 24px; font-weight: bold">
-          🌍 HelloAgents智能旅行助手
+          🌍 LangGraph智能旅行助手
         </div>
       </a-layout-header>
       <a-layout-content style="padding: 24px">
         <router-view />
       </a-layout-content>
       <a-layout-footer style="text-align: center">
-        HelloAgents智能旅行助手 ©2025 基于HelloAgents框架
+        LangGraph智能旅行助手 ©2026
       </a-layout-footer>
     </a-layout>
   </div>
 </template>
 
 <script setup lang="ts">
+import { Layout, LayoutContent, LayoutFooter, LayoutHeader } from 'ant-design-vue'
+
+defineOptions({
+  components: { ALayout: Layout, ALayoutContent: LayoutContent, ALayoutFooter: LayoutFooter, ALayoutHeader: LayoutHeader }
+})
 </script>
 
 <style>

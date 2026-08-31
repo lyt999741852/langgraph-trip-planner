@@ -100,3 +100,27 @@ export async function healthCheck(): Promise<any> {
 }
 
 export default apiClient
+
+export async function saveTripVersion(tripId: string, plan: import('@/types').TripPlan, note = ''): Promise<any> {
+  try {
+    const response = await apiClient.post(`/api/trip/${tripId}/versions`, { plan, note })
+    return response.data
+  } catch (error: any) {
+    throw new Error(error.response?.data?.detail || error.message || '保存行程版本失败')
+  }
+}
+
+export async function recordTripFeedback(payload: {
+  user_id: string
+  trip_id?: string
+  rating: number
+  comment?: string
+  liked_preferences?: string[]
+  disliked_preferences?: string[]
+}): Promise<void> {
+  try {
+    await apiClient.post('/api/memory/feedback', payload)
+  } catch (error: any) {
+    throw new Error(error.response?.data?.detail || error.message || '保存反馈失败')
+  }
+}

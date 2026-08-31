@@ -6,21 +6,15 @@ from typing import List
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from dotenv import load_dotenv
 
-# 加载环境变量
-# 首先尝试加载当前目录的.env
-load_dotenv()
-
-# 然后尝试加载HelloAgents的.env(如果存在)
-helloagents_env = Path(__file__).parent.parent.parent.parent / "HelloAgents" / ".env"
-if helloagents_env.exists():
-    load_dotenv(helloagents_env, override=False)  # 不覆盖已有的环境变量
-
+BACKEND_DIR = Path(__file__).resolve().parent.parent
+ENV_FILE = BACKEND_DIR / ".env"
+load_dotenv(ENV_FILE)
 
 class Settings(BaseSettings):
     """应用配置"""
 
     # 应用基本配置
-    app_name: str = "HelloAgents智能旅行助手"
+    app_name: str = "LangGraph智能旅行助手"
     app_version: str = "1.0.0"
     debug: bool = False
 
@@ -33,21 +27,51 @@ class Settings(BaseSettings):
 
     # 高德地图API配置
     amap_api_key: str = ""
+    amap_timeout_seconds: float = 15.0
+    amap_retry_attempts: int = 2
+    amap_rate_limit_per_minute: int = 50
+    amap_cache_ttl_seconds: int = 3600
+    amap_poi_detail_limit: int = 6
+    amap_mcp_pool_size: int = 3
 
     # Unsplash API配置
     unsplash_access_key: str = ""
     unsplash_secret_key: str = ""
 
-    # LLM配置 (从环境变量读取,由HelloAgents管理)
-    openai_api_key: str = ""
-    openai_base_url: str = "https://api.openai.com/v1"
-    openai_model: str = "gpt-4"
+    # 本地基础设施（第三阶段：记忆、任务状态、RAG）
+    mongodb_url: str = "mongodb://localhost:27017"
+    mongodb_database: str = "trip_planner"
+    redis_url: str = "redis://localhost:6379/0"
+    elasticsearch_url: str = "http://localhost:9200"
+    elasticsearch_index: str = "travel_knowledge"
+    infrastructure_recheck_seconds: float = 5.0
+
+    # RAG 配置：仅定义可审计管线，不在未授权文档上执行入库或模型推理
+    rag_enabled: bool = False
+    rag_chunking_strategy: str = "parent_child"
+    rag_chunk_size: int = 800
+    rag_chunk_overlap: int = 120
+    rag_parent_chunk_size: int = 2400
+    rag_embedding_model: str = "BAAI/bge-m3"
+    rag_retrieval_mode: str = "hybrid"
+    rag_keyword_weight: float = 0.35
+    rag_vector_weight: float = 0.65
+    rag_retrieval_top_k: int = 20
+    rag_reranker_model: str = "BAAI/bge-reranker-v2-m3"
+    rag_rerank_top_n: int = 5
+
+    # OpenAI-compatible LLM configuration
+    llm_api_key: str = ""
+    llm_base_url: str = "https://api.openai.com/v1"
+    llm_model_id: str = "gpt-4o-mini"
+    llm_timeout: float = 60.0
+    llm_temperature: float = 0.2
 
     # 日志配置
     log_level: str = "INFO"
 
     model_config = SettingsConfigDict(
-        env_file=".env", case_sensitive=False, extra="ignore"
+        env_file=ENV_FILE, case_sensitive=False, extra="ignore"
     )
 
     def get_cors_origins_list(self) -> List[str]:
@@ -73,8 +97,7 @@ def validate_config():
     if not settings.amap_api_key:
         errors.append("AMAP_API_KEY未配置")
 
-    # HelloAgentsLLM会自动从LLM_API_KEY读取,不强制要求OPENAI_API_KEY
-    llm_api_key = os.getenv("LLM_API_KEY") or os.getenv("OPENAI_API_KEY")
+    llm_api_key = settings.llm_api_key or os.getenv("OPENAI_API_KEY")
     if not llm_api_key:
         warnings.append("LLM_API_KEY或OPENAI_API_KEY未配置,LLM功能可能无法使用")
 
@@ -97,11 +120,14 @@ def print_config():
     print(f"版本: {settings.app_version}")
     print(f"服务器: {settings.host}:{settings.port}")
     print(f"高德地图API Key: {'已配置' if settings.amap_api_key else '未配置'}")
+    print(f"MongoDB: {settings.mongodb_url}")
+    print(f"Redis: {settings.redis_url}")
+    print(f"Elasticsearch: {settings.elasticsearch_url}/{settings.elasticsearch_index}")
 
     # 检查LLM配置
-    llm_api_key = os.getenv("LLM_API_KEY") or os.getenv("OPENAI_API_KEY")
-    llm_base_url = os.getenv("LLM_BASE_URL") or settings.openai_base_url
-    llm_model = os.getenv("LLM_MODEL_ID") or settings.openai_model
+    llm_api_key = settings.llm_api_key or os.getenv("OPENAI_API_KEY")
+    llm_base_url = settings.llm_base_url
+    llm_model = settings.llm_model_id
 
     print(f"LLM API Key: {'已配置' if llm_api_key else '未配置'}")
     print(f"LLM Base URL: {llm_base_url}")

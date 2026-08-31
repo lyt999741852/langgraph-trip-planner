@@ -1,5 +1,7 @@
 """启动脚本"""
 
+import os
+
 import uvicorn
 from app.config import get_settings
 
@@ -10,6 +12,6 @@ if __name__ == "__main__":
         "app.api.main:app",
         host=settings.host,
         port=settings.port,
-        reload=True,
+        reload=os.getenv("BACKEND_RELOAD", "false").lower() == "true",
         log_level=settings.log_level.lower()
     )

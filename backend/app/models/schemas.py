@@ -17,6 +17,19 @@ class TripRequest(BaseModel):
     accommodation: str = Field(..., description="住宿偏好", examples=["经济型酒店"])
     preferences: list[str] = Field(default_factory=list, description="旅行偏好标签")
     free_text_input: Optional[str] = Field(default="", description="额外要求")
+    traveler_count: int = Field(default=1, ge=1, le=20, description="出行人数")
+    budget_total: Optional[int] = Field(default=None, ge=0, le=1_000_000, description="总预算上限（元）")
+    pace: Literal["relaxed", "balanced", "intensive"] = Field(
+        default="balanced", description="行程节奏：宽松、均衡或紧凑"
+    )
+    user_id: Optional[str] = Field(
+        default=None, min_length=1, max_length=128,
+        description="前端匿名设备标识；用于持久偏好，不包含手机号或身份信息",
+    )
+    conversation_id: Optional[str] = Field(
+        default=None, min_length=1, max_length=128,
+        description="可恢复的匿名多轮会话标识",
+    )
 
     @field_validator("city", "transportation", "accommodation")
     @classmethod
@@ -90,6 +103,58 @@ class AuditReport(BaseModel):
     revision_count: int = 0
 
 
+class SupervisorDecision(BaseModel):
+    """Supervisor Agent 对研究任务范围的结构化决策。"""
+
+    reasoning: str = Field(default="", max_length=500)
+    attraction_queries: list[str] = Field(default_factory=list, max_length=4)
+    include_hotels: bool = True
+    include_weather: bool = True
+    include_knowledge: bool = True
+
+
+class ResearchTask(BaseModel):
+    """经策略层校验后可交给 worker 执行的任务。"""
+
+    task_id: str = Field(..., min_length=1, max_length=80)
+    kind: Literal["attraction", "hotel", "weather", "knowledge"]
+    agent_name: str
+    provider: Literal["amap_mcp", "elasticsearch"]
+    tool_name: str
+    arguments: dict[str, object] = Field(default_factory=dict)
+    required: bool = False
+
+
+class ResearchPlan(BaseModel):
+    strategy: Literal["supervisor_map_reduce"] = "supervisor_map_reduce"
+    reasoning: str = ""
+    tasks: list[ResearchTask] = Field(default_factory=list, min_length=1, max_length=8)
+
+
+class ToolExecutionResult(BaseModel):
+    """所有 MCP、检索 worker 共享的标准结果信封。"""
+
+    task_id: str
+    kind: Literal["attraction", "hotel", "weather", "knowledge"]
+    agent_name: str
+    provider: Literal["amap_mcp", "elasticsearch"]
+    tool_name: str
+    status: Literal["success", "empty", "error"]
+    item_count: int = Field(default=0, ge=0)
+    duration_ms: float = Field(default=0, ge=0)
+    data: list[dict[str, object]] = Field(default_factory=list)
+    error: str = ""
+
+
+class WorkflowExecutionSummary(BaseModel):
+    strategy: str = "supervisor_map_reduce"
+    supervisor_reasoning: str = ""
+    parallel_task_count: int = Field(default=0, ge=0)
+    memory_profile_used: bool = False
+    memory_turns_used: int = Field(default=0, ge=0)
+    tasks: list[ToolExecutionResult] = Field(default_factory=list)
+
+
 class RouteInfo(BaseModel):
     distance: float = Field(..., ge=0, description="距离（米）")
     duration: int = Field(..., ge=0, description="时间（秒）")
@@ -97,6 +162,8 @@ class RouteInfo(BaseModel):
     description: str
     origin_name: str = ""
     destination_name: str = ""
+    provider: Literal["amap_mcp", "amap_web_api"] = "amap_mcp"
+    fallback_used: bool = False
 
 
 class Attraction(BaseModel):
@@ -173,6 +240,8 @@ class Budget(BaseModel):
     total_meals: int = Field(default=0, ge=0)
     total_transportation: int = Field(default=0, ge=0)
     total: int = Field(default=0, ge=0)
+    price_basis: Literal["verified", "estimated", "partial", "unknown"] = "estimated"
+    notes: list[str] = Field(default_factory=list)
 
 
 class TripPlan(BaseModel):
@@ -186,6 +255,7 @@ class TripPlan(BaseModel):
     sources: list[DataSource] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
     audit_report: Optional[AuditReport] = None
+    execution_summary: Optional[WorkflowExecutionSummary] = None
 
     @model_validator(mode="after")
     def validate_calendar(self):
@@ -212,6 +282,31 @@ class TripPlanResponse(BaseModel):
     status: Literal["completed", "degraded", "failed"] = "completed"
     warnings: list[str] = Field(default_factory=list)
 
+
+class TripVersionCreateRequest(BaseModel):
+    """用户编辑后的可追溯行程版本。"""
+
+    plan: TripPlan
+    note: str = Field(default="", max_length=500)
+
+
+class WorkflowRunResumeRequest(BaseModel):
+    """Anonymous owner marker required to replay a saved planning request."""
+
+    user_id: Optional[str] = Field(default=None, min_length=1, max_length=128)
+
+
+class TravelKnowledgeDocument(BaseModel):
+    """仅接受拥有授权或自行撰写的旅行知识，避免未经授权的网站爬取。"""
+
+    id: Optional[str] = Field(default=None, max_length=128)
+    title: str = Field(..., min_length=1, max_length=200)
+    content: str = Field(..., min_length=20, max_length=20_000)
+    city: str = Field(default="", max_length=80)
+    source_name: str = Field(default="user_upload", max_length=100)
+    source_url: str = Field(default="", max_length=500)
+    license_note: str = Field(default="", max_length=500)
+    tags: list[str] = Field(default_factory=list, max_length=20)
 
 class POIInfo(BaseModel):
     id: str
@@ -247,3 +342,24 @@ class ErrorResponse(BaseModel):
     message: str
     error_code: Optional[str] = None
     warnings: list[str] = Field(default_factory=list)
+
+
+class ConversationCreateRequest(BaseModel):
+    user_id: str = Field(..., min_length=1, max_length=128)
+    title: str = Field(default="旅行规划会话", max_length=120)
+
+
+class ConversationMessageCreateRequest(BaseModel):
+    user_id: str = Field(..., min_length=1, max_length=128)
+    role: Literal["user", "assistant", "system"]
+    content: str = Field(..., min_length=1, max_length=4000)
+    metadata: dict[str, object] = Field(default_factory=dict)
+
+
+class FeedbackCreateRequest(BaseModel):
+    user_id: str = Field(..., min_length=1, max_length=128)
+    trip_id: Optional[str] = Field(default=None, max_length=128)
+    rating: int = Field(..., ge=1, le=5)
+    comment: str = Field(default="", max_length=1000)
+    liked_preferences: list[str] = Field(default_factory=list, max_length=20)
+    disliked_preferences: list[str] = Field(default_factory=list, max_length=20)

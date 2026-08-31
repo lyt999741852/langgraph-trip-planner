@@ -1,10 +1,12 @@
 import { createApp } from 'vue'
 import { createRouter, createWebHistory } from 'vue-router'
-import Antd from 'ant-design-vue'
 import 'ant-design-vue/dist/reset.css'
 import App from './App.vue'
-import Home from './views/Home.vue'
-import Result from './views/Result.vue'
+
+// Split page-level code so the map/export dependencies on the result page do
+// not delay the first visit to the planning form.
+const Home = () => import('./views/Home.vue')
+const Result = () => import('./views/Result.vue')
 
 const router = createRouter({
   history: createWebHistory(),
@@ -25,6 +27,4 @@ const router = createRouter({
 const app = createApp(App)
 
 app.use(router)
-app.use(Antd)
-
 app.mount('#app')

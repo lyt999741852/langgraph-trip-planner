@@ -15,6 +15,7 @@ export interface Attraction {
   rating?: number
   image_url?: string
   ticket_price?: number
+  poi_id?: string
 }
 
 export interface Meal {
@@ -24,6 +25,7 @@ export interface Meal {
   location?: Location
   description?: string
   estimated_cost?: number
+  poi_id?: string
 }
 
 export interface Hotel {
@@ -35,6 +37,7 @@ export interface Hotel {
   distance: string
   type: string
   estimated_cost?: number
+  poi_id?: string
 }
 
 export interface Budget {
@@ -43,6 +46,8 @@ export interface Budget {
   total_meals: number
   total_transportation: number
   total: number
+  price_basis?: 'verified' | 'estimated' | 'partial' | 'unknown'
+  notes?: string[]
 }
 
 export interface RouteInfo {
@@ -52,6 +57,8 @@ export interface RouteInfo {
   description: string
   origin_name?: string
   destination_name?: string
+  provider?: 'amap_mcp' | 'amap_web_api'
+  fallback_used?: boolean
 }
 
 export interface DataSource {
@@ -97,6 +104,28 @@ export interface AuditReport {
   issues: AuditIssue[]
   revision_count: number
 }
+
+export interface ToolExecutionResult {
+  task_id: string
+  kind: 'attraction' | 'hotel' | 'weather' | 'knowledge'
+  agent_name: string
+  provider: 'amap_mcp' | 'elasticsearch'
+  tool_name: string
+  status: 'success' | 'empty' | 'error'
+  item_count: number
+  duration_ms: number
+  error?: string
+}
+
+export interface WorkflowExecutionSummary {
+  strategy: string
+  supervisor_reasoning: string
+  parallel_task_count: number
+  memory_profile_used: boolean
+  memory_turns_used: number
+  tasks: ToolExecutionResult[]
+}
+
 export interface TripPlan {
   city: string
   start_date: string
@@ -108,6 +137,7 @@ export interface TripPlan {
   sources?: DataSource[]
   warnings?: string[]
   audit_report?: AuditReport
+  execution_summary?: WorkflowExecutionSummary
 }
 
 export interface TripFormData {
@@ -119,6 +149,11 @@ export interface TripFormData {
   accommodation: string
   preferences: string[]
   free_text_input: string
+  traveler_count: number
+  budget_total?: number
+  pace: 'relaxed' | 'balanced' | 'intensive'
+  user_id?: string
+  conversation_id?: string
 }
 
 export interface TripPlanResponse {
@@ -139,4 +174,8 @@ export interface WorkflowProgressEvent {
   status?: 'completed' | 'degraded' | 'failed'
   warnings?: string[]
   data?: TripPlan
+  persisted?: boolean
+  tool?: string
+  tool_status?: 'success' | 'empty' | 'error'
+  item_count?: number
 }
