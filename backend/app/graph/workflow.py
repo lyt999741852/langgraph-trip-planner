@@ -10,14 +10,21 @@ from typing import Any, AsyncIterator
 
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.graph import END, START, StateGraph
+from langgraph.types import Send
 
+from ..config import settings
 from ..models.schemas import (
     AuditReport,
     DataSource,
     POIInfo,
+    ResearchPlan,
+    ResearchTask,
+    SupervisorDecision,
+    ToolExecutionResult,
     TripPlan,
     TripRequest,
     WeatherInfo,
+    WorkflowExecutionSummary,
 )
 from ..services.amap_service import AmapService, AmapServiceError, get_amap_service
 from ..services.llm_service import get_llm
@@ -36,6 +43,14 @@ class PlanningWorkflowError(RuntimeError):
 
 RESEARCH_PROMPT = """你是旅行研究员。你只能依据输入中的高德候选数据形成研究摘要，禁止新增景点、酒店、地址或坐标。
 请分析候选地点与用户偏好的匹配度、适合的区域组合和天气注意事项。输出简洁的中文研究摘要，不输出 JSON。
+"""
+
+SUPERVISOR_PROMPT = """你是旅行研究 Supervisor。请根据用户需求决定检索策略，而不是直接生成行程。
+输出 SupervisorDecision JSON：
+1. attraction_queries 给出 1-4 个简短检索词，覆盖用户偏好，禁止写具体虚构地点；
+2. 住宿、天气通常需要查询，只有需求明确不需要时才能关闭；
+3. knowledge 仅表示是否需要授权知识库辅助，不代表知识一定存在；
+4. 只输出 JSON，不要 Markdown。
 """
 
 PLANNER_PROMPT = """你是约束驱动的旅行规划专家。请严格依据用户需求、研究摘要和结构化候选数据生成行程。
@@ -61,11 +76,10 @@ REVISION_PROMPT = """你是旅行规划修订专家。根据审计问题修改�
 
 NODE_PROGRESS = {
     "validate_request": (5, "正在校验旅行需求"),
-    "load_memory": (12, "正在加载偏好记忆"),
-    "search_attractions": (20, "正在搜索景点候选"),
-    "search_hotels": (20, "正在搜索酒店候选"),
-    "query_weather": (20, "正在查询天气"),
-    "retrieve_knowledge": (20, "正在检索授权旅行知识"),
+    "load_memory": (10, "正在加载短期与长期记忆"),
+    "supervise_research": (15, "Supervisor 正在制定研究任务"),
+    "execute_research_task": (25, "研究 Worker 正在调用工具"),
+    "aggregate_research": (35, "正在聚合标准化工具结果"),
     "synthesize_research": (40, "正在汇总旅行研究资料"),
     "create_plan": (60, "正在生成初步行程"),
     "enrich_plan": (75, "正在计算预算和真实路线"),
@@ -96,6 +110,17 @@ class TripPlanningWorkflow:
             try:
                 update = await handler(state)
                 event = {"node": node_name, "duration_ms": round((time.perf_counter() - started) * 1000, 2), "success": True}
+                task = state.get("research_task")
+                if task is not None:
+                    event.update({
+                        "task_id": task.task_id,
+                        "task_kind": task.kind,
+                        "tool_name": task.tool_name,
+                    })
+                results = update.get("tool_results", [])
+                if results:
+                    event["tool_status"] = results[0].status
+                    event["item_count"] = results[0].item_count
                 return {**update, "trace_events": [event]}
             except Exception as exc:
                 event = {"node": node_name, "duration_ms": round((time.perf_counter() - started) * 1000, 2), "success": False, "error_type": type(exc).__name__}
@@ -110,10 +135,9 @@ class TripPlanningWorkflow:
         builder = StateGraph(TripGraphState)
         builder.add_node("validate_request", self._instrument("validate_request", self._validate_request))
         builder.add_node("load_memory", self._instrument("load_memory", self._load_memory))
-        builder.add_node("search_attractions", self._instrument("search_attractions", self._search_attractions))
-        builder.add_node("search_hotels", self._instrument("search_hotels", self._search_hotels))
-        builder.add_node("query_weather", self._instrument("query_weather", self._query_weather))
-        builder.add_node("retrieve_knowledge", self._instrument("retrieve_knowledge", self._retrieve_knowledge))
+        builder.add_node("supervise_research", self._instrument("supervise_research", self._supervise_research))
+        builder.add_node("execute_research_task", self._instrument("execute_research_task", self._execute_research_task))
+        builder.add_node("aggregate_research", self._instrument("aggregate_research", self._aggregate_research))
         builder.add_node("synthesize_research", self._instrument("synthesize_research", self._synthesize_research))
         builder.add_node("create_plan", self._instrument("create_plan", self._create_plan))
         builder.add_node("enrich_plan", self._instrument("enrich_plan", self._enrich_plan))
@@ -124,15 +148,14 @@ class TripPlanningWorkflow:
 
         builder.add_edge(START, "validate_request")
         builder.add_edge("validate_request", "load_memory")
-        # 三个外部数据节点在同一个 superstep 中并行执行。
-        builder.add_edge("load_memory", "search_attractions")
-        builder.add_edge("load_memory", "search_hotels")
-        builder.add_edge("load_memory", "query_weather")
-        builder.add_edge("load_memory", "retrieve_knowledge")
-        builder.add_edge(
-            ["search_attractions", "search_hotels", "query_weather", "retrieve_knowledge"],
-            "synthesize_research",
+        builder.add_edge("load_memory", "supervise_research")
+        builder.add_conditional_edges(
+            "supervise_research",
+            self._dispatch_research_tasks,
+            ["execute_research_task"],
         )
+        builder.add_edge("execute_research_task", "aggregate_research")
+        builder.add_edge("aggregate_research", "synthesize_research")
         builder.add_edge("synthesize_research", "create_plan")
         builder.add_edge("create_plan", "enrich_plan")
         builder.add_edge("enrich_plan", "audit_plan")
@@ -161,97 +184,233 @@ class TripPlanningWorkflow:
         return {
             "user_profile": profile,
             "conversation_context": conversation_context,
+            "memory_snapshot": {
+                "profile_used": bool(profile),
+                "conversation_turns": len(conversation_context),
+                "conversation_id": request.conversation_id or "",
+            },
             "skill_context": travel_skill_registry.as_context(request),
         }
 
-    async def _retrieve_knowledge(self, state: TripGraphState) -> dict[str, Any]:
-        request = state["request"]
-        query = " ".join([request.city, *request.preferences, request.free_text_input or ""]).strip()
-        documents = await self.knowledge.search(query, city=request.city)
-        safe_documents = safe_rag_documents(documents)
-        result: dict[str, Any] = {"rag_documents": safe_documents}
-        if len(safe_documents) != len(documents):
-            result["warnings"] = ["已过滤疑似提示注入的知识库内容"]
-        if safe_documents:
-            result["sources"] = [DataSource(
-                provider="elasticsearch", kind="authorized_knowledge", query=query,
-                item_count=len(safe_documents),
-            )]
-        return result
-    async def _search_attractions(self, state: TripGraphState) -> dict[str, Any]:
-        request = state["request"]
-        keywords = request.preferences or ["旅游景点"]
+    @staticmethod
+    def _compile_research_plan(
+        request: TripRequest,
+        decision: SupervisorDecision,
+    ) -> ResearchPlan:
+        queries = list(dict.fromkeys(
+            query.strip() for query in decision.attraction_queries if query.strip()
+        ))[:4]
+        if not queries:
+            queries = request.preferences[:4] or ["旅游景点"]
 
-        async def search(keyword: str) -> list[POIInfo]:
-            return await asyncio.to_thread(self.amap_service.search_poi, keyword, request.city)
-
-        try:
-            groups = await asyncio.gather(*(search(keyword) for keyword in keywords))
-            unique: dict[str, POIInfo] = {}
-            for item in (poi for group in groups for poi in group):
-                unique[item.id or f"{item.name}:{item.address}"] = item
-            candidates = list(unique.values())
-            warnings = [] if candidates else ["高德地图没有返回景点候选，无法保证景点真实性"]
-            return {
-                "attraction_candidates": candidates,
-                "sources": [DataSource(
-                    provider="amap_mcp", kind="poi",
-                    query=f"{request.city}:{','.join(keywords)}", item_count=len(candidates),
-                )],
-                "warnings": warnings,
-            }
-        except Exception as exc:
-            return {
-                "attraction_candidates": [],
-                "sources": [DataSource(provider="amap_mcp", kind="poi", query=request.city)],
-                "warnings": [f"景点查询失败：{exc}"],
-            }
-
-    async def _search_hotels(self, state: TripGraphState) -> dict[str, Any]:
-        request = state["request"]
-        keyword = f"{request.accommodation} 酒店"
-        try:
-            candidates = await asyncio.to_thread(
-                self.amap_service.search_poi, keyword, request.city
+        tasks = [
+            ResearchTask(
+                task_id=f"attraction-{index + 1}",
+                kind="attraction",
+                agent_name="AttractionResearchAgent",
+                provider="amap_mcp",
+                tool_name="maps_text_search",
+                arguments={"keywords": query, "city": request.city},
+                required=True,
             )
-            return {
-                "hotel_candidates": candidates,
-                "sources": [DataSource(
-                    provider="amap_mcp", kind="hotel",
-                    query=f"{request.city}:{keyword}", item_count=len(candidates),
-                )],
-                "warnings": [] if candidates else ["高德地图没有返回酒店候选"],
-            }
-        except Exception as exc:
-            return {
-                "hotel_candidates": [],
-                "sources": [DataSource(provider="amap_mcp", kind="hotel", query=request.city)],
-                "warnings": [f"酒店查询失败：{exc}"],
-            }
+            for index, query in enumerate(queries)
+        ]
+        if decision.include_hotels or request.travel_days > 1:
+            tasks.append(ResearchTask(
+                task_id="hotel-1",
+                kind="hotel",
+                agent_name="HotelResearchAgent",
+                provider="amap_mcp",
+                tool_name="maps_text_search",
+                arguments={
+                    "keywords": f"{request.accommodation} 酒店",
+                    "city": request.city,
+                },
+            ))
+        # Weather is a safety input and remains mandatory even if the model
+        # attempts to skip it.
+        tasks.append(ResearchTask(
+            task_id="weather-1",
+            kind="weather",
+            agent_name="WeatherResearchAgent",
+            provider="amap_mcp",
+            tool_name="maps_weather",
+            arguments={"city": request.city},
+        ))
+        if decision.include_knowledge and settings.rag_enabled:
+            query = " ".join([
+                request.city,
+                *request.preferences,
+                request.free_text_input or "",
+            ]).strip()
+            tasks.append(ResearchTask(
+                task_id="knowledge-1",
+                kind="knowledge",
+                agent_name="KnowledgeResearchAgent",
+                provider="elasticsearch",
+                tool_name="authorized_knowledge_search",
+                arguments={"query": query, "city": request.city},
+            ))
+        return ResearchPlan(reasoning=decision.reasoning, tasks=tasks)
 
-    async def _query_weather(self, state: TripGraphState) -> dict[str, Any]:
+    async def _supervise_research(self, state: TripGraphState) -> dict[str, Any]:
         request = state["request"]
+        payload = {
+            "request": request.model_dump(mode="json"),
+            "memory": state.get("memory_snapshot", {}),
+            "skills": state.get("skill_context", {}),
+            "output_schema": SupervisorDecision.model_json_schema(),
+        }
+        discovery, response = await asyncio.gather(
+            asyncio.to_thread(self.amap_service.available_tool_names),
+            self.llm.complete(
+                SUPERVISOR_PROMPT,
+                json.dumps(payload, ensure_ascii=False),
+                json_mode=True,
+            ),
+            return_exceptions=True,
+        )
+        warnings: list[str] = []
+        if isinstance(discovery, BaseException):
+            warnings.append(f"MCP 工具发现降级：{discovery}")
+        if isinstance(response, BaseException):
+            decision = SupervisorDecision(
+                reasoning="Supervisor Agent 不可用，使用确定性研究策略",
+                attraction_queries=request.preferences or ["旅游景点"],
+            )
+            warnings.append(f"Supervisor Agent 降级：{response}")
+        else:
+            try:
+                decision = parse_model(response, SupervisorDecision)
+            except StructuredOutputError as exc:
+                decision = SupervisorDecision(
+                    reasoning="Supervisor 输出校验失败，使用确定性研究策略",
+                    attraction_queries=request.preferences or ["旅游景点"],
+                )
+                warnings.append(f"Supervisor Agent 输出已回退：{exc}")
+        plan = self._compile_research_plan(request, decision)
+        return {"research_plan": plan, "warnings": warnings}
+
+    @staticmethod
+    def _dispatch_research_tasks(state: TripGraphState) -> list[Send]:
+        return [
+            Send(
+                "execute_research_task",
+                {"request": state["request"], "research_task": task},
+            )
+            for task in state["research_plan"].tasks
+        ]
+
+    async def _execute_research_task(
+        self, state: TripGraphState
+    ) -> dict[str, Any]:
+        task = state["research_task"]
+        arguments = task.arguments
+        started = time.perf_counter()
+        data: list[dict[str, object]] = []
+        error = ""
         try:
-            weather = await asyncio.to_thread(self.amap_service.get_weather, request.city)
-            start, end = request.start_date, request.end_date
-            relevant = [item for item in weather if start <= item.date <= end]
-            warnings = []
-            if not relevant:
-                warnings.append("旅行日期超出天气预报范围或高德未返回天气数据")
-            return {
-                "weather_info": relevant,
-                "sources": [DataSource(
-                    provider="amap_mcp", kind="weather",
-                    query=f"{request.city}:{start}~{end}", item_count=len(relevant),
-                )],
-                "warnings": warnings,
-            }
+            if task.kind in {"attraction", "hotel"}:
+                items = await asyncio.to_thread(
+                    self.amap_service.search_poi,
+                    str(arguments.get("keywords", "")),
+                    str(arguments.get("city", "")),
+                )
+                data = [item.model_dump(mode="json") for item in items]
+            elif task.kind == "weather":
+                items = await asyncio.to_thread(
+                    self.amap_service.get_weather,
+                    str(arguments.get("city", "")),
+                )
+                data = [item.model_dump(mode="json") for item in items]
+            else:
+                documents = await self.knowledge.search(
+                    str(arguments.get("query", "")),
+                    city=str(arguments.get("city", "")),
+                )
+                safe_documents = safe_rag_documents(documents)
+                data = [dict(item) for item in safe_documents]
+                if len(safe_documents) != len(documents):
+                    error = f"过滤了 {len(documents) - len(safe_documents)} 条疑似提示注入内容"
+            status = "success" if data else "empty"
         except Exception as exc:
-            return {
-                "weather_info": [],
-                "sources": [DataSource(provider="amap_mcp", kind="weather", query=request.city)],
-                "warnings": [f"天气查询失败：{exc}"],
-            }
+            status = "error"
+            error = str(exc)
+        result = ToolExecutionResult(
+            task_id=task.task_id,
+            kind=task.kind,
+            agent_name=task.agent_name,
+            provider=task.provider,
+            tool_name=task.tool_name,
+            status=status,
+            item_count=len(data),
+            duration_ms=round((time.perf_counter() - started) * 1000, 2),
+            data=data,
+            error=error,
+        )
+        return {"tool_results": [result]}
+
+    async def _aggregate_research(
+        self, state: TripGraphState
+    ) -> dict[str, Any]:
+        request = state["request"]
+        task_by_id = {task.task_id: task for task in state["research_plan"].tasks}
+        attraction_by_id: dict[str, POIInfo] = {}
+        hotel_by_id: dict[str, POIInfo] = {}
+        weather_by_date: dict[str, WeatherInfo] = {}
+        documents: list[dict[str, Any]] = []
+        sources: list[DataSource] = []
+        warnings: list[str] = []
+
+        for raw_result in state.get("tool_results", []):
+            result = ToolExecutionResult.model_validate(raw_result)
+            task = task_by_id[result.task_id]
+            query = str(task.arguments.get("keywords", task.arguments.get("query", request.city)))
+            source_kind = {
+                "attraction": "poi",
+                "hotel": "hotel",
+                "weather": "weather",
+                "knowledge": "authorized_knowledge",
+            }[result.kind]
+            sources.append(DataSource(
+                provider=result.provider,
+                kind=source_kind,
+                query=query,
+                item_count=result.item_count,
+            ))
+            if result.status == "error":
+                warnings.append(f"{result.agent_name} 调用 {result.tool_name} 失败：{result.error}")
+                continue
+            if result.status == "empty":
+                warnings.append(f"{result.agent_name} 未返回可用数据")
+            elif result.error:
+                warnings.append(result.error)
+            if result.kind == "attraction":
+                for item in result.data:
+                    poi = POIInfo.model_validate(item)
+                    attraction_by_id[poi.id or f"{poi.name}:{poi.address}"] = poi
+            elif result.kind == "hotel":
+                for item in result.data:
+                    poi = POIInfo.model_validate(item)
+                    hotel_by_id[poi.id or f"{poi.name}:{poi.address}"] = poi
+            elif result.kind == "weather":
+                for item in result.data:
+                    weather = WeatherInfo.model_validate(item)
+                    if request.start_date <= weather.date <= request.end_date:
+                        weather_by_date[weather.date] = weather
+            else:
+                documents.extend(dict(item) for item in result.data)
+
+        if not weather_by_date:
+            warnings.append("旅行日期超出天气预报范围或高德未返回天气数据")
+        return {
+            "attraction_candidates": list(attraction_by_id.values()),
+            "hotel_candidates": list(hotel_by_id.values()),
+            "weather_info": list(weather_by_date.values()),
+            "rag_documents": documents,
+            "sources": sources,
+            "warnings": warnings,
+        }
 
     async def _synthesize_research(self, state: TripGraphState) -> dict[str, Any]:
         attractions = state.get("attraction_candidates", [])
@@ -465,10 +624,45 @@ class TripPlanningWorkflow:
         plan.sources = state.get("sources", [])
         plan.audit_report = report
         plan.warnings = list(dict.fromkeys(warnings))
+        memory = state.get("memory_snapshot", {})
+        research_plan = state.get("research_plan")
+        plan.execution_summary = WorkflowExecutionSummary(
+            supervisor_reasoning=(
+                research_plan.reasoning
+                if research_plan is not None
+                else "工作流未记录 Supervisor 计划"
+            ),
+            parallel_task_count=len(state.get("tool_results", [])),
+            memory_profile_used=bool(memory.get("profile_used")),
+            memory_turns_used=int(memory.get("conversation_turns", 0)),
+            tasks=[
+                ToolExecutionResult.model_validate(item).model_copy(
+                    update={"data": []}
+                )
+                for item in state.get("tool_results", [])
+            ],
+        )
         return {
             "final_plan": plan,
             "status": "completed" if report.passed and not warnings else "degraded",
         }
+
+    @staticmethod
+    def _memory_summary(state: TripGraphState, plan: TripPlan) -> str:
+        request = state["request"]
+        preferences = "、".join(request.preferences) or "未指定"
+        latest = (
+            f"最近规划：{plan.city} {plan.start_date}至{plan.end_date}，"
+            f"{request.traveler_count}人，{request.pace}节奏，偏好{preferences}；"
+            f"审计{plan.audit_report.score if plan.audit_report else 0}分；"
+            f"建议：{plan.overall_suggestions}"
+        )
+        previous = next((
+            str(item.get("content", "")).removeprefix("历史会话摘要：")
+            for item in state.get("conversation_context", [])
+            if item.get("memory_type") == "rolling_summary"
+        ), "")
+        return f"{previous[-600:]} | {latest}".strip(" |")
 
     async def _persist_plan(self, state: TripGraphState) -> dict[str, Any]:
         metadata = state.get("metadata", {})
@@ -494,6 +688,12 @@ class TripPlanningWorkflow:
                 "assistant",
                 f"已生成 {plan.city} 行程：{plan.overall_suggestions}",
                 {"trip_id": trip_id, "status": state.get("status", "completed")},
+            )
+            await self.persistence.update_conversation_summary(
+                state["request"].conversation_id,
+                state["request"].user_id,
+                self._memory_summary(state, plan),
+                trip_id,
             )
         warnings: list[str] = []
         if not saved:
@@ -544,6 +744,17 @@ class TripPlanningWorkflow:
                     "progress": progress,
                     "message": message,
                 }
+                if node_name == "execute_research_task" and isinstance(node_update, dict):
+                    results = node_update.get("tool_results", [])
+                    if results:
+                        result = ToolExecutionResult.model_validate(results[0])
+                        event.update({
+                            "node": f"worker:{result.kind}",
+                            "message": f"{result.agent_name} 已完成 {result.tool_name}",
+                            "tool": result.tool_name,
+                            "tool_status": result.status,
+                            "item_count": result.item_count,
+                        })
                 if isinstance(node_update, dict) and node_update.get("warnings"):
                     event["warnings"] = node_update["warnings"]
                 if node_name == "persist_plan":

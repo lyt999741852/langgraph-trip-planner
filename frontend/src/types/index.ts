@@ -37,6 +37,7 @@ export interface Hotel {
   distance: string
   type: string
   estimated_cost?: number
+  poi_id?: string
 }
 
 export interface Budget {
@@ -101,6 +102,28 @@ export interface AuditReport {
   issues: AuditIssue[]
   revision_count: number
 }
+
+export interface ToolExecutionResult {
+  task_id: string
+  kind: 'attraction' | 'hotel' | 'weather' | 'knowledge'
+  agent_name: string
+  provider: 'amap_mcp' | 'elasticsearch'
+  tool_name: string
+  status: 'success' | 'empty' | 'error'
+  item_count: number
+  duration_ms: number
+  error?: string
+}
+
+export interface WorkflowExecutionSummary {
+  strategy: string
+  supervisor_reasoning: string
+  parallel_task_count: number
+  memory_profile_used: boolean
+  memory_turns_used: number
+  tasks: ToolExecutionResult[]
+}
+
 export interface TripPlan {
   city: string
   start_date: string
@@ -112,6 +135,7 @@ export interface TripPlan {
   sources?: DataSource[]
   warnings?: string[]
   audit_report?: AuditReport
+  execution_summary?: WorkflowExecutionSummary
 }
 
 export interface TripFormData {
@@ -149,4 +173,7 @@ export interface WorkflowProgressEvent {
   warnings?: string[]
   data?: TripPlan
   persisted?: boolean
+  tool?: string
+  tool_status?: 'success' | 'empty' | 'error'
+  item_count?: number
 }

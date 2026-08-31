@@ -43,6 +43,12 @@ class FakeAmapService:
         return ["maps_text_search", "maps_weather"]
 
 
+class WeatherFailureAmapService(FakeAmapService):
+    def get_weather(self, city):
+        self._record("weather")
+        raise RuntimeError("weather unavailable")
+
+
 class FakeLLM:
     provider = "fake"
     model = "fake"
@@ -51,6 +57,14 @@ class FakeLLM:
         self.first_plan_is_invalid = first_plan_is_invalid
 
     async def complete(self, system, user_prompt, *, json_mode=False):
+        if "研究任务调度" in system or "旅行研究 Supervisor" in system:
+            return json.dumps({
+                "reasoning": "并行查询景点、酒店和天气",
+                "attraction_queries": ["历史文化"],
+                "include_hotels": True,
+                "include_weather": True,
+                "include_knowledge": True,
+            }, ensure_ascii=False)
         if "旅行研究员" in system or "旅行研究" in system:
             return "故宫与酒店均位于北京核心区域。"
         if "旅行计划审计员" in system:
@@ -119,6 +133,22 @@ class FakePersistenceService:
     ):
         return True
 
+    async def update_conversation_summary(
+        self, conversation_id, user_id, summary, trip_id=""
+    ):
+        return True
+
+
+class FakeMemoryPersistenceService(FakePersistenceService):
+    async def get_profile(self, user_id):
+        return {"effective_preferences": ["历史文化", "亲子"]}
+
+    async def get_conversation_context(self, conversation_id, user_id, limit=12):
+        return [
+            {"role": "system", "content": "历史会话摘要：上次选择公共交通", "memory_type": "rolling_summary"},
+            {"role": "user", "content": "这次节奏宽松一些"},
+        ]
+
 
 def make_workflow(*, llm=None, persistence=None):
     return TripPlanningWorkflow(
@@ -150,6 +180,11 @@ def test_graph_runs_parallel_research_and_recalculates_budget():
     assert max(starts) - min(starts) < 0.04
     assert state["final_plan"].budget.total == 150
     assert len(state["final_plan"].sources) == 3
+    assert state["final_plan"].execution_summary.parallel_task_count == 3
+    assert {item.kind for item in state["final_plan"].execution_summary.tasks} == {
+        "attraction", "hotel", "weather"
+    }
+    assert all(not item.data for item in state["final_plan"].execution_summary.tasks)
     assert "validate_request" in workflow.graph.get_graph().nodes
 
 
@@ -170,7 +205,10 @@ def test_stream_exposes_real_graph_nodes():
 
     events = asyncio.run(collect())
     nodes = {event.get("node") for event in events}
-    assert {"search_attractions", "search_hotels", "query_weather", "audit_plan"} <= nodes
+    assert {
+        "supervise_research", "aggregate_research", "audit_plan",
+        "worker:attraction", "worker:hotel", "worker:weather",
+    } <= nodes
     assert events[-1]["event"] == "completed"
     assert events[-1]["data"]["city"] == "北京"
     assert events[-1]["node"] == "persist_plan"
@@ -190,3 +228,34 @@ def test_stream_reports_degraded_when_persistence_fails():
     assert completed["persisted"] is False
     assert completed["status"] == "degraded"
     assert any("仅保留在当前会话" in item for item in completed["data"]["warnings"])
+
+
+def test_worker_failure_is_normalized_and_plan_degrades():
+    workflow = TripPlanningWorkflow(
+        amap_service=WeatherFailureAmapService(),
+        llm=FakeLLM(),
+        persistence=FakePersistenceService(),
+        knowledge=FakeKnowledgeService(),
+    )
+    state = asyncio.run(workflow.run(make_request(), trip_id="worker-error"))
+
+    weather_result = next(
+        item for item in state["final_plan"].execution_summary.tasks
+        if item.kind == "weather"
+    )
+    assert weather_result.status == "error"
+    assert weather_result.tool_name == "maps_weather"
+    assert "weather unavailable" in weather_result.error
+    assert state["status"] == "degraded"
+
+
+def test_execution_summary_reports_memory_used():
+    request = make_request().model_copy(update={
+        "user_id": "memory-user", "conversation_id": "memory-conversation"
+    })
+    workflow = make_workflow(persistence=FakeMemoryPersistenceService())
+    state = asyncio.run(workflow.run(request, trip_id="memory-summary"))
+
+    summary = state["final_plan"].execution_summary
+    assert summary.memory_profile_used is True
+    assert summary.memory_turns_used == 2

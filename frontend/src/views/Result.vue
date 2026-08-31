@@ -101,6 +101,35 @@
           </a-list>
         </a-card>
 
+        <a-card
+          v-if="tripPlan.execution_summary"
+          title="🤖 多智能体执行链路"
+          :bordered="false"
+          class="audit-card"
+        >
+          <a-space wrap style="margin-bottom: 12px">
+            <a-tag color="blue">Supervisor → Parallel Workers → Aggregator</a-tag>
+            <span>并行任务：{{ tripPlan.execution_summary.parallel_task_count }} 个</span>
+            <span>
+              记忆：{{ tripPlan.execution_summary.memory_profile_used ? '已使用长期偏好' : '本轮新用户' }}，
+              {{ tripPlan.execution_summary.memory_turns_used }} 条上下文
+            </span>
+          </a-space>
+          <p>{{ tripPlan.execution_summary.supervisor_reasoning }}</p>
+          <a-list :data-source="tripPlan.execution_summary.tasks" size="small">
+            <template #renderItem="{ item }">
+              <a-list-item>
+                <a-tag :color="item.status === 'success' ? 'success' : item.status === 'empty' ? 'warning' : 'error'">
+                  {{ item.status }}
+                </a-tag>
+                <strong>{{ item.agent_name }}</strong>
+                <span>{{ item.tool_name }}</span>
+                <span>{{ item.item_count }} 条 / {{ Math.round(item.duration_ms) }} ms</span>
+              </a-list-item>
+            </template>
+          </a-list>
+        </a-card>
+
         <!-- 顶部信息区:左侧概览+预算,右侧地图 -->
         <a-card title="行程反馈" :bordered="false" class="audit-card">
           <a-space wrap>

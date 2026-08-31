@@ -119,7 +119,19 @@ class PersistenceService:
             profile = await asyncio.to_thread(
                 self._mongo_db().user_profiles.find_one, {"user_id": user_id}, {"_id": 0}
             )
-            return profile or {}
+            if not profile:
+                return {}
+            disliked = set(profile.get("disliked_preferences", []))
+            combined = [
+                *profile.get("liked_preferences", []),
+                *profile.get("preferences", []),
+                *profile.get("history_preferences", []),
+            ]
+            profile["effective_preferences"] = [
+                item for item in dict.fromkeys(combined)
+                if item and item not in disliked
+            ]
+            return profile
         except PyMongoError as exc:
             logger.warning("Could not read user profile: %s", exc)
             return {}
@@ -139,7 +151,20 @@ class PersistenceService:
             await asyncio.to_thread(
                 self._mongo_db().user_profiles.update_one,
                 {"user_id": user_id},
-                {"$set": profile, "$setOnInsert": {"liked_preferences": [], "disliked_preferences": [], "created_at": _now()}},
+                {
+                    "$set": profile,
+                    "$setOnInsert": {
+                        "liked_preferences": [],
+                        "disliked_preferences": [],
+                        "created_at": _now(),
+                    },
+                    "$addToSet": {
+                        "history_preferences": {
+                            "$each": request.get("preferences", [])
+                        }
+                    },
+                    "$inc": {"planning_count": 1},
+                },
                 upsert=True,
             )
             return True
@@ -265,10 +290,47 @@ class PersistenceService:
                 {"conversation_id": conversation_id, "user_id": user_id}, {"_id": 0, "role": 1, "content": 1, "created_at": 1}
             ).sort("created_at", DESCENDING).limit(limit)
             messages = await asyncio.to_thread(list, cursor)
-            return list(reversed(messages))
+            context = list(reversed(messages))
+            summary = str(owner.get("summary", "")).strip()
+            if summary:
+                context.insert(0, {
+                    "role": "system",
+                    "content": f"历史会话摘要：{summary}",
+                    "memory_type": "rolling_summary",
+                })
+            return context
         except PyMongoError as exc:
             logger.warning("Could not read conversation context: %s", exc)
             return []
+
+    async def update_conversation_summary(
+        self,
+        conversation_id: str | None,
+        user_id: str | None,
+        summary: str,
+        trip_id: str = "",
+    ) -> bool:
+        if (
+            not conversation_id
+            or not user_id
+            or not summary.strip()
+            or not await asyncio.to_thread(self._ensure_mongo_sync)
+        ):
+            return False
+        try:
+            result = await asyncio.to_thread(
+                self._mongo_db().conversations.update_one,
+                {"conversation_id": conversation_id, "user_id": user_id},
+                {"$set": {
+                    "summary": summary.strip()[:1500],
+                    "last_trip_id": trip_id,
+                    "updated_at": _now(),
+                }},
+            )
+            return result.matched_count == 1
+        except PyMongoError as exc:
+            logger.warning("Could not update conversation summary: %s", exc)
+            return False
 
     async def get_conversation(self, conversation_id: str, user_id: str, limit: int = 50) -> dict[str, Any] | None:
         if not await asyncio.to_thread(self._ensure_mongo_sync):

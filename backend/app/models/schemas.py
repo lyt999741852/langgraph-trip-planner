@@ -103,6 +103,58 @@ class AuditReport(BaseModel):
     revision_count: int = 0
 
 
+class SupervisorDecision(BaseModel):
+    """Supervisor Agent 对研究任务范围的结构化决策。"""
+
+    reasoning: str = Field(default="", max_length=500)
+    attraction_queries: list[str] = Field(default_factory=list, max_length=4)
+    include_hotels: bool = True
+    include_weather: bool = True
+    include_knowledge: bool = True
+
+
+class ResearchTask(BaseModel):
+    """经策略层校验后可交给 worker 执行的任务。"""
+
+    task_id: str = Field(..., min_length=1, max_length=80)
+    kind: Literal["attraction", "hotel", "weather", "knowledge"]
+    agent_name: str
+    provider: Literal["amap_mcp", "elasticsearch"]
+    tool_name: str
+    arguments: dict[str, object] = Field(default_factory=dict)
+    required: bool = False
+
+
+class ResearchPlan(BaseModel):
+    strategy: Literal["supervisor_map_reduce"] = "supervisor_map_reduce"
+    reasoning: str = ""
+    tasks: list[ResearchTask] = Field(default_factory=list, min_length=1, max_length=8)
+
+
+class ToolExecutionResult(BaseModel):
+    """所有 MCP、检索 worker 共享的标准结果信封。"""
+
+    task_id: str
+    kind: Literal["attraction", "hotel", "weather", "knowledge"]
+    agent_name: str
+    provider: Literal["amap_mcp", "elasticsearch"]
+    tool_name: str
+    status: Literal["success", "empty", "error"]
+    item_count: int = Field(default=0, ge=0)
+    duration_ms: float = Field(default=0, ge=0)
+    data: list[dict[str, object]] = Field(default_factory=list)
+    error: str = ""
+
+
+class WorkflowExecutionSummary(BaseModel):
+    strategy: str = "supervisor_map_reduce"
+    supervisor_reasoning: str = ""
+    parallel_task_count: int = Field(default=0, ge=0)
+    memory_profile_used: bool = False
+    memory_turns_used: int = Field(default=0, ge=0)
+    tasks: list[ToolExecutionResult] = Field(default_factory=list)
+
+
 class RouteInfo(BaseModel):
     distance: float = Field(..., ge=0, description="距离（米）")
     duration: int = Field(..., ge=0, description="时间（秒）")
@@ -201,6 +253,7 @@ class TripPlan(BaseModel):
     sources: list[DataSource] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
     audit_report: Optional[AuditReport] = None
+    execution_summary: Optional[WorkflowExecutionSummary] = None
 
     @model_validator(mode="after")
     def validate_calendar(self):

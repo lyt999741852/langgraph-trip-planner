@@ -14,7 +14,7 @@ from redis.exceptions import RedisError
 
 from ..config import get_settings
 from ..models.schemas import Location, POIInfo, RouteInfo, WeatherInfo
-from .mcp_client import MCPClientError, StdioMCPClient, get_amap_mcp_client
+from .mcp_client import MCPClientError, get_amap_mcp_client
 
 
 class AmapServiceError(RuntimeError):
@@ -96,7 +96,7 @@ class AmapService:
 
     def __init__(
         self,
-        mcp_client: StdioMCPClient | Any | None = None,
+        mcp_client: Any | None = None,
         redis_client: Redis | None | object = _REDIS_UNSET,
     ):
         settings = get_settings()

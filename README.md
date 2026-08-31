@@ -10,14 +10,16 @@
 flowchart TD
     START --> validate_request
     validate_request --> load_memory
-    load_memory --> search_attractions
-    load_memory --> search_hotels
-    load_memory --> query_weather
-    load_memory --> retrieve_knowledge
-    search_attractions --> synthesize_research
-    search_hotels --> synthesize_research
-    query_weather --> synthesize_research
-    retrieve_knowledge --> synthesize_research
+    load_memory --> supervise_research
+    supervise_research -->|LangGraph Send| attraction_worker
+    supervise_research -->|LangGraph Send| hotel_worker
+    supervise_research -->|LangGraph Send| weather_worker
+    supervise_research -->|按配置启用| knowledge_worker
+    attraction_worker --> aggregate_research
+    hotel_worker --> aggregate_research
+    weather_worker --> aggregate_research
+    knowledge_worker --> aggregate_research
+    aggregate_research --> synthesize_research
     synthesize_research --> create_plan
     create_plan --> enrich_plan
     enrich_plan --> audit_plan
@@ -30,17 +32,20 @@ flowchart TD
 
 角色划分：
 
+- Supervisor Agent：分析需求并输出结构化研究决策，由策略层编译为安全任务计划；
+- Attraction / Hotel / Weather / Knowledge Worker：并行执行单一职责的工具任务；
 - Research Agent：仅依据高德候选数据形成研究摘要；
 - Planner Agent：生成满足日期、偏好和候选证据约束的结构化计划；
 - Auditor Agent：与确定性规则共同检查节奏、天气适配、餐饮和用户要求；
-- Tool Nodes：景点、酒店、天气、路线和预算等确定性能力，不滥用 Agent。
+- Aggregator / Tool Nodes：聚合标准 ToolResult，并完成路线、预算等确定性计算。
 
 ## 已实现能力
 
-- 真实 `StateGraph`、节点、边、并行 fan-out/fan-in 和条件修订循环；
+- 真实 `StateGraph`、Supervisor 动态任务规划、`Send` 并行 map-reduce 和条件修订循环；
 - LangGraph `InMemorySaver` 线程级 Checkpoint；`MongoDB` 持久化用户偏好、行程和版本历史；
-- 景点、酒店、天气、授权知识检索四个 I/O 节点 fan-out/fan-in 并行运行；
-- 基于官方 MCP Python SDK 的工具发现、结构化调用和兼容性解析；
+- 景点、酒店、天气与授权知识检索按任务计划动态 fan-out/fan-in；
+- 基于官方 MCP Python SDK 的有界长连接池、工具发现、结构化调用和兼容性解析；
+- 统一 ToolResult 记录 Agent、Provider、工具名、状态、耗时、条目数与错误信息；
 - POI、天气、地理编码、路线查询适配器；
 - 日期跨度、经纬度、行程连续性和数据类型校验；
 - 预算由后端重新计算，不信任 LLM 合计；
@@ -51,7 +56,7 @@ flowchart TD
 - Redis 保存 SSE 规划任务状态（24 小时 TTL），前端匿名 ID 关联偏好记忆；
 - Elasticsearch 提供仅限授权内容的文档写入、检索与来源治理能力；
 - Skill Registry 将无障碍、亲子、过敏/忌口与预算偏好转换为规划约束和审计提示；
-- 前端展示降级警告和数据来源，并能将编辑后的行程写为可追溯版本；
+- 前端展示多智能体执行链路、降级警告和数据来源，并能将编辑后的行程写为可追溯版本；
 - 原同步响应接口继续兼容。
 
 ## 项目结构
@@ -150,7 +155,7 @@ cd ../frontend
 npm run build
 ```
 
-测试覆盖请求约束、MCP 解析、POI/天气/路线模型、并行研究、预算重算、审计修订和 SSE 事件。
+测试覆盖请求约束、MCP 连接池、POI/天气/路线模型、Supervisor 动态并行、ToolResult 降级、记忆闭环、预算重算、审计修订和 SSE 事件。
 
 ## 数据质量策略
 
@@ -163,7 +168,7 @@ npm run build
 
 ## 可靠性、记忆与可观测性
 
-- 高德 MCP 适配层会用 `maps_search_detail` 补齐文本搜索缺失的 POI 坐标；实际工具调用受 Redis 缓存、超时、指数重试和固定窗口限流保护。
-- 匿名 `user_id + conversation_id` 支持多轮会话；MongoDB 保存偏好、消息、行程、版本和反馈，后续规划只读取同一用户的最近上下文。`DELETE /api/memory/profiles/{user_id}` 可删除该用户的持久数据。
+- 高德 MCP 适配层使用有界持久连接池，并用 `maps_search_detail` 补齐 POI 坐标；实际调用受 Redis 缓存、超时、指数重试和固定窗口限流保护。
+- 匿名 `user_id + conversation_id` 支持多轮会话；MongoDB 保存滚动摘要、最近消息、累计偏好、行程、版本和反馈，后续规划只读取同一用户的记忆。`DELETE /api/memory/profiles/{user_id}` 可删除该用户的持久数据。
 - 每个 LangGraph 节点记录耗时和结果；`GET /api/observability/traces/{trip_id}` 查看单次 trace，`GET /api/observability/summary` 查看聚合 P95、节点次数和失败数。
 - 前端地图支持按天筛选、路线方向线和可配置的高德样式；需使用独立的 Web JS Key，不能复用 Web 服务 Key。

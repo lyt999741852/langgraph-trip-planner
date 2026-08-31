@@ -32,6 +32,7 @@ class Settings(BaseSettings):
     amap_rate_limit_per_minute: int = 50
     amap_cache_ttl_seconds: int = 3600
     amap_poi_detail_limit: int = 6
+    amap_mcp_pool_size: int = 3
 
     # Unsplash API配置
     unsplash_access_key: str = ""

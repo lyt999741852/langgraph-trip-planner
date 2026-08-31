@@ -1,11 +1,13 @@
 """FastAPI 主应用。"""
 
+import asyncio
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from ..config import get_settings, print_config, validate_config
+from ..services.mcp_client import close_amap_mcp_client
 from .routes import map as map_routes
 from .routes import knowledge, memory, observability, poi, trip
 
@@ -18,8 +20,11 @@ async def lifespan(_: FastAPI):
     print_config()
     validate_config()
     print("配置验证通过，API 文档：http://localhost:8000/docs\n")
-    yield
-    print("应用正在关闭")
+    try:
+        yield
+    finally:
+        await asyncio.to_thread(close_amap_mcp_client)
+        print("应用正在关闭")
 
 
 app = FastAPI(
