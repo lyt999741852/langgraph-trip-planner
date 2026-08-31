@@ -81,6 +81,8 @@ class PersistenceService:
             db.feedback.create_index([("user_id", ASCENDING), ("created_at", DESCENDING)])
             db.workflow_traces.create_index([("trip_id", ASCENDING)], unique=True)
             db.workflow_traces.create_index([("created_at", DESCENDING)])
+            db.workflow_runs.create_index([("trip_id", ASCENDING)], unique=True)
+            db.workflow_runs.create_index([("user_id", ASCENDING), ("updated_at", DESCENDING)])
             self._mongo_ready = True
             return True
         except PyMongoError as exc:
@@ -379,6 +381,7 @@ class PersistenceService:
                 asyncio.to_thread(db.trips.delete_many, {"user_id": user_id}),
                 asyncio.to_thread(db.trip_versions.delete_many, {"trip_id": {"$in": trip_ids}}),
                 asyncio.to_thread(db.workflow_traces.delete_many, {"user_id": user_id}),
+                asyncio.to_thread(db.workflow_runs.delete_many, {"user_id": user_id}),
                 asyncio.to_thread(db.feedback.delete_many, {"user_id": user_id}),
                 asyncio.to_thread(db.conversations.delete_many, {"user_id": user_id}),
                 asyncio.to_thread(db.conversation_messages.delete_many, {"conversation_id": {"$in": conversation_ids}}),
@@ -389,6 +392,100 @@ class PersistenceService:
         except PyMongoError as exc:
             logger.warning("Could not delete user data: %s", exc)
             return False
+
+    async def start_workflow_run(
+        self,
+        trip_id: str,
+        user_id: str | None,
+        request: dict[str, Any],
+        *,
+        replay: bool = False,
+    ) -> bool:
+        """Create or restart a durable run ledger without storing raw tool payloads.
+
+        LangGraph's in-memory checkpoint remains useful while a process is
+        alive.  This record makes an interrupted request observable and lets
+        the API safely replay the original validated request after a restart.
+        """
+        if not await asyncio.to_thread(self._ensure_mongo_sync):
+            return False
+        try:
+            now = _now()
+            update: dict[str, Any] = {
+                "$set": {
+                    "trip_id": trip_id,
+                    "user_id": user_id or "anonymous",
+                    "request": request,
+                    "status": "running",
+                    "current_node": "created",
+                    "progress": 0,
+                    "message": "规划任务已创建" if not replay else "正在安全重放原始规划请求",
+                    "updated_at": now,
+                    "completed_at": None,
+                    "failure": "",
+                },
+                "$setOnInsert": {"created_at": now, "resume_count": 0},
+            }
+            if replay:
+                update["$inc"] = {"resume_count": 1}
+            await asyncio.to_thread(
+                self._mongo_db().workflow_runs.update_one,
+                {"trip_id": trip_id}, update, upsert=True,
+            )
+            return True
+        except PyMongoError as exc:
+            logger.warning("Could not start workflow run ledger: %s", exc)
+            return False
+
+    async def checkpoint_workflow_run(
+        self,
+        trip_id: str,
+        *,
+        status: str,
+        current_node: str,
+        progress: int,
+        message: str = "",
+        failure: str = "",
+    ) -> bool:
+        """Persist a compact progress checkpoint emitted by the API/SSE layer."""
+        if not await asyncio.to_thread(self._ensure_mongo_sync):
+            return False
+        try:
+            fields: dict[str, Any] = {
+                "status": status,
+                "current_node": current_node[:120],
+                "progress": max(0, min(int(progress), 100)),
+                "message": message[:500],
+                "updated_at": _now(),
+            }
+            if failure:
+                fields["failure"] = failure[:1000]
+            if status in {"completed", "degraded", "failed"}:
+                fields["completed_at"] = _now()
+            result = await asyncio.to_thread(
+                self._mongo_db().workflow_runs.update_one,
+                {"trip_id": trip_id}, {"$set": fields},
+            )
+            return result.matched_count == 1
+        except PyMongoError as exc:
+            logger.warning("Could not checkpoint workflow run: %s", exc)
+            return False
+
+    async def get_workflow_run(
+        self, trip_id: str, user_id: str | None = None
+    ) -> dict[str, Any] | None:
+        if not await asyncio.to_thread(self._ensure_mongo_sync):
+            return None
+        try:
+            owner = user_id or "anonymous"
+            return await asyncio.to_thread(
+                self._mongo_db().workflow_runs.find_one,
+                {"trip_id": trip_id, "user_id": owner}, {"_id": 0},
+            )
+        except PyMongoError as exc:
+            logger.warning("Could not read workflow run: %s", exc)
+            return None
+
     async def save_workflow_trace(self, trip_id: str, user_id: str | None, events: list[dict[str, Any]], status: str) -> bool:
         if not await asyncio.to_thread(self._ensure_mongo_sync):
             return False

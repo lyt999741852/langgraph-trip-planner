@@ -428,13 +428,30 @@
 <script setup lang="ts">
 import { ref, onMounted, nextTick } from 'vue'
 import { useRouter } from 'vue-router'
-import { message } from 'ant-design-vue'
+import {
+  Affix, Alert, BackTop, Button, Card, Collapse, CollapsePanel, Descriptions,
+  DescriptionsItem, Divider, Dropdown, Empty, Input, InputNumber, List,
+  ListItem, ListItemMeta, Menu, MenuItem, Rate, Select, SelectOption, Space,
+  SubMenu, Tag, Textarea, message
+} from 'ant-design-vue'
 import { DownOutlined } from '@ant-design/icons-vue'
 import AMapLoader from '@amap/amap-jsapi-loader'
 import html2canvas from 'html2canvas'
 import jsPDF from 'jspdf'
 import type { TripPlan } from '@/types'
 import { recordTripFeedback, saveTripVersion } from '@/services/api'
+
+defineOptions({
+  components: {
+    AAffix: Affix, AAlert: Alert, ABackTop: BackTop, AButton: Button, ACard: Card,
+    ACollapse: Collapse, ACollapsePanel: CollapsePanel, ADescriptions: Descriptions,
+    ADescriptionsItem: DescriptionsItem, ADivider: Divider, ADropdown: Dropdown,
+    AEmpty: Empty, AInput: Input, AInputNumber: InputNumber, AList: List,
+    AListItem: ListItem, AListItemMeta: ListItemMeta, AMenu: Menu, AMenuItem: MenuItem,
+    ARate: Rate, ASelect: Select, ASelectOption: SelectOption, ASpace: Space,
+    ASubMenu: SubMenu, ATag: Tag, ATextarea: Textarea
+  }
+})
 
 const router = useRouter()
 const tripPlan = ref<TripPlan | null>(null)

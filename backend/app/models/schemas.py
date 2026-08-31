@@ -290,6 +290,12 @@ class TripVersionCreateRequest(BaseModel):
     note: str = Field(default="", max_length=500)
 
 
+class WorkflowRunResumeRequest(BaseModel):
+    """Anonymous owner marker required to replay a saved planning request."""
+
+    user_id: Optional[str] = Field(default=None, min_length=1, max_length=128)
+
+
 class TravelKnowledgeDocument(BaseModel):
     """仅接受拥有授权或自行撰写的旅行知识，避免未经授权的网站爬取。"""
 

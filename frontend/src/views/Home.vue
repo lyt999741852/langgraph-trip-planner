@@ -227,10 +227,22 @@
 <script setup lang="ts">
 import { ref, reactive, watch } from 'vue'
 import { useRouter } from 'vue-router'
-import { message } from 'ant-design-vue'
+import {
+  Button, Card, Checkbox, CheckboxGroup, Col, DatePicker, Form, FormItem,
+  Input, InputNumber, Progress, Row, Select, SelectOption, Textarea, message
+} from 'ant-design-vue'
 import { generateTripPlanStream } from '@/services/api'
 import type { TripFormData } from '@/types'
 import type { Dayjs } from 'dayjs'
+
+defineOptions({
+  components: {
+    AButton: Button, ACard: Card, ACheckbox: Checkbox, ACheckboxGroup: CheckboxGroup,
+    ACol: Col, ADatePicker: DatePicker, AForm: Form, AFormItem: FormItem,
+    AInput: Input, AInputNumber: InputNumber, AProgress: Progress, ARow: Row,
+    ASelect: Select, ASelectOption: SelectOption, ATextarea: Textarea
+  }
+})
 
 const router = useRouter()
 const loading = ref(false)

@@ -42,7 +42,7 @@ flowchart TD
 ## 已实现能力
 
 - 真实 `StateGraph`、Supervisor 动态任务规划、`Send` 并行 map-reduce 和条件修订循环；
-- LangGraph `InMemorySaver` 线程级 Checkpoint；`MongoDB` 持久化用户偏好、行程和版本历史；
+- LangGraph `InMemorySaver` 提供进程内线程级 Checkpoint；MongoDB 持久化用户偏好、行程、版本和可审计运行台账；
 - 景点、酒店、天气与授权知识检索按任务计划动态 fan-out/fan-in；
 - 基于官方 MCP Python SDK 的有界长连接池、工具发现、结构化调用和兼容性解析；
 - 统一 ToolResult 记录 Agent、Provider、工具名、状态、耗时、条目数与错误信息；
@@ -53,6 +53,7 @@ flowchart TD
 - 确定性审计 + Auditor Agent，最多自动修订两次；
 - 数据来源、查询时间、条目数量和降级警告；
 - SSE 返回 LangGraph 真实节点进度；
+- MongoDB 记录运行节点、进度和失败原因；服务重启后可按原始校验请求安全重放失败任务；
 - Redis 保存 SSE 规划任务状态（24 小时 TTL），前端匿名 ID 关联偏好记忆；
 - Elasticsearch 提供仅限授权内容的文档写入、检索与来源治理能力；
 - Skill Registry 将无障碍、亲子、过敏/忌口与预算偏好转换为规划约束和审计提示；
@@ -137,6 +138,7 @@ npm run dev
 - `POST /api/trip/plan/stream`：SSE 流式返回节点进度和最终计划；
 - `GET /api/trip/health`：返回图节点和 MCP 工具清单；
 - `GET /api/trip/{trip_id}`、`GET/POST /api/trip/{trip_id}/versions`：读取行程及版本历史、保存编辑版本；
+- `GET /api/trip/{trip_id}/run`、`POST /api/trip/{trip_id}/resume`：读取运行台账、在失败后安全重放原始请求；
 - `GET /api/trip/tasks/{trip_id}`：读取 Redis 中的规划任务状态；
 - `POST /api/knowledge/documents`、`GET /api/knowledge/search`：写入与检索授权旅行知识；
 - `GET /api/map/poi`：结构化 POI 查询；
@@ -150,12 +152,13 @@ npm run dev
 cd backend
 pip install -r requirements-dev.txt
 python -m pytest -q
+python -m evals.runner
 
 cd ../frontend
 npm run build
 ```
 
-测试覆盖请求约束、MCP 连接池、POI/天气/路线模型、Supervisor 动态并行、ToolResult 降级、记忆闭环、预算重算、审计修订和 SSE 事件。
+测试覆盖请求约束、MCP 连接池、POI/天气/路线模型、Supervisor 动态并行、ToolResult 降级、记忆闭环、预算重算、审计修订和 SSE 事件。`python -m evals.runner` 使用离线确定性适配器评测并行证据、审计修订和工具降级三条关键工作流契约，不消耗 LLM 或地图额度。
 
 ## 数据质量策略
 
@@ -171,5 +174,5 @@ npm run build
 - 高德 MCP 适配层使用有界持久连接池，并用 `maps_search_detail` 补齐 POI 坐标；实际调用受 Redis 缓存、超时、指数重试和固定窗口限流保护。
 - 公交路线在第三方 MCP 传输不兼容时使用同一 Web 服务 Key 调用高德官方结构化接口，并在路线和来源中记录实际 Provider。
 - 匿名 `user_id + conversation_id` 支持多轮会话；MongoDB 保存滚动摘要、最近消息、累计偏好、行程、版本和反馈，后续规划只读取同一用户的记忆。`DELETE /api/memory/profiles/{user_id}` 可删除该用户的持久数据。
-- 每个 LangGraph 节点记录耗时和结果；`GET /api/observability/traces/{trip_id}` 查看单次 trace，`GET /api/observability/summary` 查看聚合 P95、节点次数和失败数。
+- 每个 LangGraph 节点记录耗时和结果；MongoDB 额外保存不含原始工具载荷的运行台账。`GET /api/observability/traces/{trip_id}` 查看单次 trace，`GET /api/observability/summary` 查看聚合 P95、节点次数和失败数。`resume` 是对失败请求的安全重放，不声称跨进程从任意 LangGraph 节点继续执行。
 - 前端地图支持按天筛选、路线方向线和可配置的高德样式；需使用独立的 Web JS Key，不能复用 Web 服务 Key。

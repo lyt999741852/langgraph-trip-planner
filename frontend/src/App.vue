@@ -17,6 +17,11 @@
 </template>
 
 <script setup lang="ts">
+import { Layout, LayoutContent, LayoutFooter, LayoutHeader } from 'ant-design-vue'
+
+defineOptions({
+  components: { ALayout: Layout, ALayoutContent: LayoutContent, ALayoutFooter: LayoutFooter, ALayoutHeader: LayoutHeader }
+})
 </script>
 
 <style>
