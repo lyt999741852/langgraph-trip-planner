@@ -57,6 +57,8 @@ export interface RouteInfo {
   description: string
   origin_name?: string
   destination_name?: string
+  provider?: 'amap_mcp' | 'amap_web_api'
+  fallback_used?: boolean
 }
 
 export interface DataSource {

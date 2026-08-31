@@ -522,12 +522,14 @@ class TripPlanningWorkflow:
                 return None
             try:
                 return await asyncio.to_thread(
-                    self.amap_service.plan_route,
-                    origin_evidence.address or origin_evidence.name,
-                    destination_evidence.address or destination_evidence.name,
+                    self.amap_service.plan_route_by_coordinates,
+                    origin_evidence.location,
+                    destination_evidence.location,
                     request.city,
                     request.city,
                     route_type,
+                    origin_evidence.name,
+                    destination_evidence.name,
                 )
             except (AmapServiceError, Exception) as exc:
                 warnings.append(f"路线 {origin.name} → {destination.name} 查询失败：{exc}")
@@ -543,7 +545,21 @@ class TripPlanningWorkflow:
                 day.route_legs = [leg for leg in legs if leg is not None]
 
         plan.budget = recalculate_budget(plan)
-        return {"draft_plan": plan, "warnings": warnings}
+        route_legs = [leg for day in plan.days for leg in day.route_legs]
+        route_sources = [
+            DataSource(
+                provider=provider,
+                kind="route",
+                query=f"{request.city}:{route_type}",
+                item_count=sum(leg.provider == provider for leg in route_legs),
+            )
+            for provider in dict.fromkeys(leg.provider for leg in route_legs)
+        ]
+        return {
+            "draft_plan": plan,
+            "warnings": warnings,
+            "sources": route_sources,
+        }
 
     async def _audit_plan(self, state: TripGraphState) -> dict[str, Any]:
         deterministic = audit_plan(

@@ -39,6 +39,15 @@ class FakeAmapService:
             description="测试路线", origin_name=origin, destination_name=destination,
         )
 
+    def plan_route_by_coordinates(
+        self, origin, destination, origin_city, destination_city, route_type,
+        origin_name="", destination_name="",
+    ):
+        return RouteInfo(
+            distance=1000, duration=900, route_type=route_type,
+            description="测试路线", origin_name=origin_name, destination_name=destination_name,
+        )
+
     def available_tool_names(self):
         return ["maps_text_search", "maps_weather"]
 

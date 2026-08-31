@@ -169,6 +169,7 @@ npm run build
 ## 可靠性、记忆与可观测性
 
 - 高德 MCP 适配层使用有界持久连接池，并用 `maps_search_detail` 补齐 POI 坐标；实际调用受 Redis 缓存、超时、指数重试和固定窗口限流保护。
+- 公交路线在第三方 MCP 传输不兼容时使用同一 Web 服务 Key 调用高德官方结构化接口，并在路线和来源中记录实际 Provider。
 - 匿名 `user_id + conversation_id` 支持多轮会话；MongoDB 保存滚动摘要、最近消息、累计偏好、行程、版本和反馈，后续规划只读取同一用户的记忆。`DELETE /api/memory/profiles/{user_id}` 可删除该用户的持久数据。
 - 每个 LangGraph 节点记录耗时和结果；`GET /api/observability/traces/{trip_id}` 查看单次 trace，`GET /api/observability/summary` 查看聚合 P95、节点次数和失败数。
 - 前端地图支持按天筛选、路线方向线和可配置的高德样式；需使用独立的 Web JS Key，不能复用 Web 服务 Key。

@@ -162,6 +162,8 @@ class RouteInfo(BaseModel):
     description: str
     origin_name: str = ""
     destination_name: str = ""
+    provider: Literal["amap_mcp", "amap_web_api"] = "amap_mcp"
+    fallback_used: bool = False
 
 
 class Attraction(BaseModel):

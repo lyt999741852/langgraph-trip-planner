@@ -9,6 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 from threading import Lock
 from typing import Any, Optional
 
+import httpx
 from redis import Redis
 from redis.exceptions import RedisError
 
@@ -102,6 +103,7 @@ class AmapService:
         settings = get_settings()
         self.mcp_client = mcp_client or get_amap_mcp_client()
         self.timeout_seconds = settings.amap_timeout_seconds
+        self._api_key = settings.amap_api_key
         self.retry_attempts = settings.amap_retry_attempts
         self.rate_limit_per_minute = settings.amap_rate_limit_per_minute
         self.poi_detail_limit = settings.amap_poi_detail_limit
@@ -304,6 +306,19 @@ class AmapService:
         }
         if route_type not in tool_map:
             raise AmapServiceError(f"不支持的路线类型：{route_type}")
+        if route_type == "transit":
+            origin = self.geocode(origin_address, origin_city)
+            destination = self.geocode(destination_address, destination_city)
+            if origin is not None and destination is not None:
+                return self.plan_route_by_coordinates(
+                    origin,
+                    destination,
+                    origin_city,
+                    destination_city,
+                    route_type,
+                    origin_address,
+                    destination_address,
+                )
         arguments: dict[str, Any] = {
             "origin_address": origin_address,
             "destination_address": destination_address,
@@ -313,7 +328,97 @@ class AmapService:
         if destination_city:
             arguments["destination_city"] = destination_city
         payload = self._call_tool(tool_map[route_type], arguments)
-        route = _find_first_dict(payload, ("distance", "duration", "cost"))
+        return self._parse_route_payload(
+            payload, route_type, origin_address, destination_address
+        )
+
+    def plan_route_by_coordinates(
+        self,
+        origin: Location,
+        destination: Location,
+        origin_city: Optional[str] = None,
+        destination_city: Optional[str] = None,
+        route_type: str = "walking",
+        origin_name: str = "",
+        destination_name: str = "",
+    ) -> RouteInfo:
+        tool_map = {
+            "walking": "maps_direction_walking_by_coordinates",
+            "driving": "maps_direction_driving_by_coordinates",
+            "transit": "maps_direction_transit_integrated_by_coordinates",
+        }
+        if route_type not in tool_map:
+            raise AmapServiceError(f"不支持的路线类型：{route_type}")
+        origin_text = f"{origin.longitude:.6f},{origin.latitude:.6f}"
+        destination_text = f"{destination.longitude:.6f},{destination.latitude:.6f}"
+        arguments: dict[str, Any] = {
+            "origin": origin_text,
+            "destination": destination_text,
+        }
+        if route_type == "transit":
+            arguments["city"] = origin_city or ""
+            arguments["cityd"] = destination_city or origin_city or ""
+        if route_type == "transit":
+            payload = self._transit_rest_fallback(arguments)
+            provider = "amap_web_api"
+        else:
+            payload = self._call_tool(tool_map[route_type], arguments)
+            provider = "amap_mcp"
+        return self._parse_route_payload(
+            payload,
+            route_type,
+            origin_name or origin_text,
+            destination_name or destination_text,
+            provider=provider,
+            fallback_used=route_type == "transit",
+        )
+
+    def _transit_rest_fallback(self, arguments: dict[str, Any]) -> dict[str, Any]:
+        """Fallback for upstream MCP transit stdout corruption."""
+        cache_key = self._cache_key("amap_rest_transit", arguments)
+        cached = self._cache_get(cache_key)
+        if isinstance(cached, dict):
+            return cached
+        try:
+            response = httpx.get(
+                "https://restapi.amap.com/v3/direction/transit/integrated",
+                params={
+                    **arguments,
+                    "key": self._api_key,
+                    "output": "JSON",
+                    "extensions": "base",
+                },
+                timeout=self.timeout_seconds,
+            )
+            response.raise_for_status()
+            payload = response.json()
+        except (httpx.HTTPError, ValueError) as exc:
+            raise AmapServiceError(
+                f"高德公交路线 MCP 与 Web API 后备调用均失败（{type(exc).__name__}）"
+            ) from exc
+        if not isinstance(payload, dict) or str(payload.get("status")) != "1":
+            info = _as_text(payload.get("info")) if isinstance(payload, dict) else "响应格式错误"
+            raise AmapServiceError(f"高德公交路线 Web API 返回失败：{info}")
+        self._cache_set(cache_key, payload)
+        return payload
+
+    @staticmethod
+    def _parse_route_payload(
+        payload: Any,
+        route_type: str,
+        origin_name: str,
+        destination_name: str,
+        provider: str = "amap_mcp",
+        fallback_used: bool = False,
+    ) -> RouteInfo:
+        route_root = payload.get("route", {}) if isinstance(payload, dict) else {}
+        route: dict[str, Any] | None = None
+        if isinstance(route_root, dict):
+            candidates = route_root.get("transits") or route_root.get("paths")
+            if isinstance(candidates, list) and candidates and isinstance(candidates[0], dict):
+                route = candidates[0]
+        if route is None:
+            route = _find_first_dict(payload, ("distance", "duration", "cost"))
         if not route:
             raise AmapServiceError("路线响应中没有找到距离与时长")
         distance = _as_number(route.get("distance"))
@@ -329,8 +434,10 @@ class AmapService:
             duration=duration,
             route_type=route_type,
             description="；".join(item for item in descriptions if item) or f"{route_type} 路线",
-            origin_name=origin_address,
-            destination_name=destination_address,
+            origin_name=origin_name,
+            destination_name=destination_name,
+            provider=provider,
+            fallback_used=fallback_used,
         )
 
     def geocode(self, address: str, city: Optional[str] = None) -> Optional[Location]:

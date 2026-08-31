@@ -1,6 +1,7 @@
 from uuid import uuid4
 
 from app.services.amap_service import AmapService, extract_json_payload
+from app.models.schemas import Location
 
 
 class FakeMCPClient:
@@ -77,3 +78,24 @@ def test_text_search_enriches_missing_location_and_caches_result():
     assert second[0].id == tool.poi_id
     assert tool.calls.count("maps_text_search") == 1
     assert tool.calls.count("maps_search_detail") == 1
+
+
+def test_transit_coordinates_use_structured_web_fallback(monkeypatch):
+    tool = FakeMCPClient()
+    service = AmapService(tool, redis_client=None)
+    monkeypatch.setattr(service, "_transit_rest_fallback", lambda arguments: {
+        "status": "1",
+        "route": {"transits": [{"distance": "3200", "duration": "1800"}]},
+    })
+
+    route = service.plan_route_by_coordinates(
+        Location(longitude=116.397, latitude=39.916),
+        Location(longitude=116.417, latitude=39.882),
+        "北京", "北京", "transit", "故宫", "天坛",
+    )
+
+    assert route.distance == 3200
+    assert route.duration == 1800
+    assert route.origin_name == "故宫"
+    assert route.provider == "amap_web_api"
+    assert route.fallback_used is True
