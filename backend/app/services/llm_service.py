@@ -1,36 +1,73 @@
-"""LLM服务模块"""
+"""Async OpenAI-compatible model client used by LangGraph nodes."""
 
-from hello_agents import HelloAgentsLLM
+from __future__ import annotations
+
+import os
+from typing import Protocol
+
+from openai import AsyncOpenAI
+
 from ..config import get_settings
 
-# 全局LLM实例
-_llm_instance = None
+
+class LLMClient(Protocol):
+    provider: str
+    model: str
+
+    async def complete(
+        self, system_prompt: str, user_prompt: str, *, json_mode: bool = False
+    ) -> str: ...
 
 
-def get_llm() -> HelloAgentsLLM:
-    """
-    获取LLM实例(单例模式)
+class OpenAICompatibleLLM:
+    """Small async adapter for OpenAI-compatible chat completion endpoints."""
 
-    Returns:
-        HelloAgentsLLM实例
-    """
-    global _llm_instance
-
-    if _llm_instance is None:
+    def __init__(self) -> None:
         settings = get_settings()
+        api_key = settings.llm_api_key or os.getenv("OPENAI_API_KEY", "")
+        if not api_key:
+            raise ValueError("LLM_API_KEY 未配置")
+        self.model = settings.llm_model_id
+        self.provider = settings.llm_base_url
+        self.temperature = settings.llm_temperature
+        self._client = AsyncOpenAI(
+            api_key=api_key,
+            base_url=settings.llm_base_url,
+            timeout=settings.llm_timeout,
+        )
 
-        # HelloAgentsLLM会自动从环境变量读取配置
-        # 包括OPENAI_API_KEY, OPENAI_BASE_URL, OPENAI_MODEL等
-        _llm_instance = HelloAgentsLLM()
+    async def complete(
+        self, system_prompt: str, user_prompt: str, *, json_mode: bool = False
+    ) -> str:
+        request: dict[str, object] = {
+            "model": self.model,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+            "temperature": self.temperature,
+        }
+        if json_mode:
+            request["response_format"] = {"type": "json_object"}
+        response = await self._client.chat.completions.create(**request)  # type: ignore[arg-type]
+        content = response.choices[0].message.content
+        if not content:
+            raise RuntimeError("LLM 返回空内容")
+        return content
 
-        print(f"✅ LLM服务初始化成功")
-        print(f"   提供商: {_llm_instance.provider}")
+
+_llm_instance: LLMClient | None = None
+
+
+def get_llm() -> LLMClient:
+    global _llm_instance
+    if _llm_instance is None:
+        _llm_instance = OpenAICompatibleLLM()
+        print("LLM服务初始化成功")
         print(f"   模型: {_llm_instance.model}")
-
     return _llm_instance
 
 
-def reset_llm():
-    """重置LLM实例(用于测试或重新配置)"""
+def reset_llm() -> None:
     global _llm_instance
     _llm_instance = None

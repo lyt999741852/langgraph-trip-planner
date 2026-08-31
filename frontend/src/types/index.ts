@@ -15,6 +15,7 @@ export interface Attraction {
   rating?: number
   image_url?: string
   ticket_price?: number
+  poi_id?: string
 }
 
 export interface Meal {
@@ -24,6 +25,7 @@ export interface Meal {
   location?: Location
   description?: string
   estimated_cost?: number
+  poi_id?: string
 }
 
 export interface Hotel {
@@ -43,6 +45,8 @@ export interface Budget {
   total_meals: number
   total_transportation: number
   total: number
+  price_basis?: 'verified' | 'estimated' | 'partial' | 'unknown'
+  notes?: string[]
 }
 
 export interface RouteInfo {
@@ -119,6 +123,9 @@ export interface TripFormData {
   accommodation: string
   preferences: string[]
   free_text_input: string
+  traveler_count: number
+  budget_total?: number
+  pace: 'relaxed' | 'balanced' | 'intensive'
   user_id?: string
   conversation_id?: string
 }
@@ -141,4 +148,5 @@ export interface WorkflowProgressEvent {
   status?: 'completed' | 'degraded' | 'failed'
   warnings?: string[]
   data?: TripPlan
+  persisted?: boolean
 }

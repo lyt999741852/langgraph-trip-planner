@@ -4,78 +4,25 @@ from __future__ import annotations
 
 import hashlib
 import json
-import re
-import sys
 import time
-from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
+from concurrent.futures import ThreadPoolExecutor
 from threading import Lock
 from typing import Any, Optional
 
-from hello_agents.tools import MCPTool
 from redis import Redis
 from redis.exceptions import RedisError
 
 from ..config import get_settings
 from ..models.schemas import Location, POIInfo, RouteInfo, WeatherInfo
+from .mcp_client import MCPClientError, StdioMCPClient, get_amap_mcp_client
 
 
 class AmapServiceError(RuntimeError):
     """高德 MCP 调用、限流或响应解析失败。"""
 
 
-_amap_mcp_tool: MCPTool | None = None
-_amap_mcp_lock = Lock()
 _amap_service: "AmapService | None" = None
-
-
-def _server_command() -> list[str]:
-    """使用当前 Python 启动 uv，避免 Windows 的 uvx PATH 差异。"""
-    return [sys.executable, "-m", "uv", "tool", "run", "amap-mcp-server"]
-
-
-def _ensure_utf8_console() -> None:
-    """HelloAgents MCP diagnostics contain emoji; GBK consoles otherwise raise before a request is sent."""
-    if hasattr(sys.stdout, "reconfigure") and (sys.stdout.encoding or "").lower() != "utf-8":
-        try:
-            sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-        except (OSError, ValueError):
-            pass
-
-
-def get_amap_mcp_tool() -> MCPTool:
-    """Create the MCP client outside FastAPI's running event loop."""
-    global _amap_mcp_tool
-    if _amap_mcp_tool is not None:
-        return _amap_mcp_tool
-
-    with _amap_mcp_lock:
-        if _amap_mcp_tool is not None:
-            return _amap_mcp_tool
-
-        _ensure_utf8_console()
-        settings = get_settings()
-        if not settings.amap_api_key:
-            raise AmapServiceError("AMAP_API_KEY 未配置")
-
-        def create_tool() -> MCPTool:
-            return MCPTool(
-                name="amap",
-                description="高德地图 MCP 服务",
-                server_command=_server_command(),
-                env={"AMAP_MAPS_API_KEY": settings.amap_api_key},
-                auto_expand=True,
-            )
-
-        # MCPTool discovers tools during construction.  Running that work in a
-        # dedicated thread avoids HelloAgents nesting an event loop inside an
-        # active FastAPI request loop on Windows.
-        with ThreadPoolExecutor(max_workers=1, thread_name_prefix="amap-init") as executor:
-            candidate = executor.submit(create_tool).result()
-
-        if not candidate.get_expanded_tools():
-            raise AmapServiceError("高德 MCP 服务已启动，但没有发现可用工具")
-        _amap_mcp_tool = candidate
-        return _amap_mcp_tool
+_REDIS_UNSET = object()
 
 def extract_json_payload(raw: Any) -> Any:
     """从 MCP 文本包装中提取第一个完整 JSON 值。"""
@@ -147,15 +94,23 @@ def _find_first_dict(value: Any, candidate_keys: tuple[str, ...]) -> Optional[di
 class AmapService:
     """将 MCP 不稳定的文本响应转为可缓存、可限流的稳定业务模型。"""
 
-    def __init__(self, mcp_tool: MCPTool | None = None, redis_client: Redis | None = None):
+    def __init__(
+        self,
+        mcp_client: StdioMCPClient | Any | None = None,
+        redis_client: Redis | None | object = _REDIS_UNSET,
+    ):
         settings = get_settings()
-        self.mcp_tool = mcp_tool or get_amap_mcp_tool()
+        self.mcp_client = mcp_client or get_amap_mcp_client()
         self.timeout_seconds = settings.amap_timeout_seconds
         self.retry_attempts = settings.amap_retry_attempts
         self.rate_limit_per_minute = settings.amap_rate_limit_per_minute
         self.poi_detail_limit = settings.amap_poi_detail_limit
         self.cache_ttl_seconds = settings.amap_cache_ttl_seconds
-        self._redis = redis_client or self._create_redis_client()
+        self._redis = (
+            self._create_redis_client()
+            if redis_client is _REDIS_UNSET
+            else redis_client
+        )
         self._local_cache: dict[str, tuple[float, Any]] = {}
         self._cache_lock = Lock()
 
@@ -172,7 +127,7 @@ class AmapService:
             return None
 
     def available_tool_names(self) -> list[str]:
-        return [tool.name for tool in self.mcp_tool.get_expanded_tools()]
+        return self.mcp_client.list_tools()
 
     @staticmethod
     def _cache_key(tool_name: str, arguments: dict[str, Any]) -> str:
@@ -224,17 +179,6 @@ class AmapService:
         except RedisError:
             return True
 
-    def _run_with_timeout(self, parameters: dict[str, Any]) -> Any:
-        executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="amap-mcp")
-        future = executor.submit(self.mcp_tool.run, parameters)
-        try:
-            return future.result(timeout=self.timeout_seconds)
-        except FutureTimeout as exc:
-            future.cancel()
-            raise AmapServiceError(f"高德 MCP 在 {self.timeout_seconds}s 内未返回") from exc
-        finally:
-            executor.shutdown(wait=False, cancel_futures=True)
-
     def _call_tool(
         self, tool_name: str, arguments: dict[str, Any], *, cacheable: bool = True
     ) -> Any:
@@ -249,8 +193,8 @@ class AmapService:
             if not self._allow_request(tool_name):
                 raise AmapServiceError(f"高德工具 {tool_name} 触发每分钟限流")
             try:
-                raw = self._run_with_timeout(
-                    {"action": "call_tool", "tool_name": tool_name, "arguments": arguments}
+                raw = self.mcp_client.call_tool(
+                    tool_name, arguments, self.timeout_seconds
                 )
                 payload = extract_json_payload(raw)
                 if isinstance(payload, dict) and payload.get("error"):
@@ -258,7 +202,7 @@ class AmapService:
                 if cacheable:
                     self._cache_set(cache_key, payload)
                 return payload
-            except Exception as exc:
+            except (MCPClientError, AmapServiceError, ValueError, TypeError) as exc:
                 last_error = exc
                 if attempt + 1 < self.retry_attempts:
                     time.sleep(0.25 * (2**attempt))

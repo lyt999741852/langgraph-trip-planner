@@ -58,7 +58,7 @@ def test_stream_api_contract(monkeypatch):
     assert events[-1]["data"]["city"] == "北京"
 
 
-def test_rag_pipeline_contract_is_configuration_only():
+def test_knowledge_pipeline_contract():
     response = TestClient(app).get("/api/knowledge/pipeline")
     assert response.status_code == 200
     payload = response.json()["data"]

@@ -1,8 +1,8 @@
 # LangGraph 智能旅行规划助手
 
-一个基于 HelloAgents、LangGraph、高德地图 MCP、FastAPI 和 Vue 3 的可审计旅行规划系统。
+一个基于 LangGraph、高德地图 MCP、FastAPI 和 Vue 3 的可审计旅行规划系统。
 
-当前版本已完成第一至第四阶段的核心工程化改造：真实 LangGraph 编排、并行研究、规划审计闭环、SSE 真实进度、MongoDB 偏好/行程版本记忆、Redis 任务状态，以及 Elasticsearch 授权知识检索与来源治理。系统不再在上游失败时返回伪造景点；缺少可信 POI 时会明确停止生成。
+系统采用真实 LangGraph 编排、并行研究、规划审计闭环和 SSE 节点进度，并使用 MongoDB 保存偏好与行程版本、Redis 管理任务状态、Elasticsearch 检索授权旅行知识。系统不会在上游失败时伪造景点；缺少可信 POI 时会明确停止生成。
 
 ## 核心架构
 
@@ -40,7 +40,7 @@ flowchart TD
 - 真实 `StateGraph`、节点、边、并行 fan-out/fan-in 和条件修订循环；
 - LangGraph `InMemorySaver` 线程级 Checkpoint；`MongoDB` 持久化用户偏好、行程和版本历史；
 - 景点、酒店、天气、授权知识检索四个 I/O 节点 fan-out/fan-in 并行运行；
-- 高德 MCP 文本响应的 JSON 提取和 Pydantic 结构化解析；
+- 基于官方 MCP Python SDK 的工具发现、结构化调用和兼容性解析；
 - POI、天气、地理编码、路线查询适配器；
 - 日期跨度、经纬度、行程连续性和数据类型校验；
 - 预算由后端重新计算，不信任 LLM 合计；
@@ -65,6 +65,10 @@ backend/app/
 │   ├── audit.py                    # 确定性审计、预算重算
 │   └── parsing.py                  # LLM JSON 解析
 ├── services/amap_service.py        # 高德 MCP 结构化适配
+├── services/mcp_client.py          # 官方 MCP SDK stdio 客户端
+├── services/llm_service.py         # OpenAI 兼容异步模型客户端
+├── services/persistence_service.py # MongoDB 与 Redis 持久化
+├── services/knowledge_service.py   # Elasticsearch 授权知识检索
 ├── models/schemas.py               # API 与工作流模型
 └── api/routes/trip.py              # 普通接口与 SSE 接口
 ```
@@ -90,7 +94,7 @@ VITE_AMAP_WEB_JS_KEY=...
 VITE_AMAP_SECURITY_JS_CODE=...
 ```
 
-## 本地基础设施（阶段三）
+## 本地基础设施
 
 ```bash
 docker compose -f docker-compose.infrastructure.yml up -d
@@ -109,7 +113,7 @@ docker compose -f docker-compose.infrastructure.yml up -d
 ```bash
 cd backend
 python -m venv .venv
-# Windows: .venv\Scripts\activate
+# Windows PowerShell: .\.venv\Scripts\Activate.ps1
 pip install -r requirements.txt
 python run.py
 ```
@@ -157,13 +161,9 @@ npm run build
 - 价格未知时使用 0，并提示用户核实，不编造实时价格。
 
 
-## 阶段五至七：可靠性、记忆与可观测性
+## 可靠性、记忆与可观测性
 
 - 高德 MCP 适配层会用 `maps_search_detail` 补齐文本搜索缺失的 POI 坐标；实际工具调用受 Redis 缓存、超时、指数重试和固定窗口限流保护。
 - 匿名 `user_id + conversation_id` 支持多轮会话；MongoDB 保存偏好、消息、行程、版本和反馈，后续规划只读取同一用户的最近上下文。`DELETE /api/memory/profiles/{user_id}` 可删除该用户的持久数据。
 - 每个 LangGraph 节点记录耗时和结果；`GET /api/observability/traces/{trip_id}` 查看单次 trace，`GET /api/observability/summary` 查看聚合 P95、节点次数和失败数。
 - 前端地图支持按天筛选、路线方向线和可配置的高德样式；需使用独立的 Web JS Key，不能复用 Web 服务 Key。
-
-## 知识增强能力
-
-系统通过 Elasticsearch 管理已授权的旅行知识，提供来源校验、文档治理、分层切分与检索策略配置，并在规划工作流中将检索结果作为带来源的参考信息使用。

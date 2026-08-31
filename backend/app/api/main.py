@@ -25,7 +25,7 @@ async def lifespan(_: FastAPI):
 app = FastAPI(
     title=settings.app_name,
     version=settings.app_version,
-    description="基于 HelloAgents 与 LangGraph 的可审计智能旅行规划 API",
+    description="基于 LangGraph 的可审计智能旅行规划 API",
     docs_url="/docs",
     redoc_url="/redoc",
     lifespan=lifespan,

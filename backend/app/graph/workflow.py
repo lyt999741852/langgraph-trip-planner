@@ -8,7 +8,6 @@ import time
 import uuid
 from typing import Any, AsyncIterator
 
-from hello_agents import SimpleAgent
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.graph import END, START, StateGraph
 
@@ -45,8 +44,9 @@ PLANNER_PROMPT = """你是约束驱动的旅行规划专家。请严格依据用
 2. 每天安排 1-3 个景点，按地理位置和游览时长合理组合；
 3. 每天包含早餐、午餐和晚餐；
 4. 日期和 day_index 必须连续；
-5. 费用未知时填 0，不得编造实时价格；
-6. 只输出一个符合给定 Schema 的 JSON 对象，不要 Markdown。
+5. 用户人数、预算上限和行程节奏属于硬约束；
+6. 费用字段由程序统一估算，模型不得编造实时价格；
+7. 只输出一个符合给定 Schema 的 JSON 对象，不要 Markdown。
 """
 
 AUDITOR_PROMPT = """你是旅行计划审计员。根据用户硬约束和已验证候选数据审查行程。
@@ -90,10 +90,6 @@ class TripPlanningWorkflow:
         self.checkpointer = InMemorySaver()
         self.graph = self._build_graph()
 
-    def _new_agent(self, name: str, system_prompt: str) -> SimpleAgent:
-        # SimpleAgent 会保存历史；每次节点调用创建新实例可避免跨用户上下文污染。
-        return SimpleAgent(name=name, llm=self.llm, system_prompt=system_prompt)
-
     def _instrument(self, node_name: str, handler):
         async def wrapped(state: TripGraphState) -> dict[str, Any]:
             started = time.perf_counter()
@@ -103,7 +99,10 @@ class TripPlanningWorkflow:
                 return {**update, "trace_events": [event]}
             except Exception as exc:
                 event = {"node": node_name, "duration_ms": round((time.perf_counter() - started) * 1000, 2), "success": False, "error_type": type(exc).__name__}
-                # 失败事件保留在异常对象之外无法写入图状态；API 层会记录失败任务。
+                try:
+                    setattr(exc, "workflow_trace_event", event)
+                except Exception:
+                    pass
                 raise
         return wrapped
 
@@ -271,10 +270,9 @@ class TripPlanningWorkflow:
             "skill_context": state.get("skill_context", {}),
             "authorized_knowledge": state.get("rag_documents", []),
         }
-        agent = self._new_agent("旅行研究员", RESEARCH_PROMPT)
         try:
-            brief = await asyncio.to_thread(
-                agent.run, json.dumps(payload, ensure_ascii=False), 1
+            brief = await self.llm.complete(
+                RESEARCH_PROMPT, json.dumps(payload, ensure_ascii=False)
             )
             return {"research_brief": brief}
         except Exception as exc:
@@ -307,8 +305,9 @@ class TripPlanningWorkflow:
         last_error: Exception | None = None
         current_prompt = prompt
         for _ in range(2):
-            agent = self._new_agent("行程规划专家", system_prompt)
-            response = await asyncio.to_thread(agent.run, current_prompt, 1)
+            response = await self.llm.complete(
+                system_prompt, current_prompt, json_mode=True
+            )
             try:
                 return parse_model(response, TripPlan)
             except StructuredOutputError as exc:
@@ -337,13 +336,36 @@ class TripPlanningWorkflow:
         request = state["request"]
         route_type = self._route_type(request.transportation)
         warnings: list[str] = []
+        verified_attractions = {
+            item.id: item for item in state.get("attraction_candidates", []) if item.id
+        }
+
+        # Replace model-generated prices with transparent deterministic estimates.
+        meal_estimates = {"breakfast": 20, "lunch": 50, "dinner": 80, "snack": 20}
+        hotel_estimates = {"经济型酒店": 300, "舒适型酒店": 500, "豪华酒店": 1000, "民宿": 400}
+        nights = max(len(plan.days) - 1, 0)
+        for day_position, day in enumerate(plan.days):
+            for attraction in day.attractions:
+                attraction.ticket_price = 0
+            for meal in day.meals:
+                meal.estimated_cost = meal_estimates.get(meal.type, 0) * request.traveler_count
+            if day.hotel:
+                day.hotel.estimated_cost = (
+                    hotel_estimates.get(request.accommodation, 0)
+                    if day_position < nights else 0
+                )
 
         async def fetch_leg(origin, destination):
+            origin_evidence = verified_attractions.get(origin.poi_id or "")
+            destination_evidence = verified_attractions.get(destination.poi_id or "")
+            if origin_evidence is None or destination_evidence is None:
+                warnings.append(f"路线 {origin.name} → {destination.name} 缺少已验证 POI，已跳过")
+                return None
             try:
                 return await asyncio.to_thread(
                     self.amap_service.plan_route,
-                    origin.address or origin.name,
-                    destination.address or destination.name,
+                    origin_evidence.address or origin_evidence.name,
+                    destination_evidence.address or destination_evidence.name,
                     request.city,
                     request.city,
                     route_type,
@@ -366,7 +388,8 @@ class TripPlanningWorkflow:
 
     async def _audit_plan(self, state: TripGraphState) -> dict[str, Any]:
         deterministic = audit_plan(
-            state["draft_plan"], state["request"], state.get("attraction_candidates", [])
+            state["draft_plan"], state["request"],
+            state.get("attraction_candidates", []), state.get("hotel_candidates", [])
         )
         payload = {
             "request": state["request"].model_dump(),
@@ -378,9 +401,10 @@ class TripPlanningWorkflow:
         }
         warnings: list[str] = []
         try:
-            agent = self._new_agent("行程审计专家", AUDITOR_PROMPT)
-            response = await asyncio.to_thread(
-                agent.run, json.dumps(payload, ensure_ascii=False), 1
+            response = await self.llm.complete(
+                AUDITOR_PROMPT,
+                json.dumps(payload, ensure_ascii=False),
+                json_mode=True,
             )
             semantic = parse_model(response, AuditReport)
             existing = {(item.type, item.day_index, item.message) for item in deterministic.issues}
@@ -449,20 +473,21 @@ class TripPlanningWorkflow:
     async def _persist_plan(self, state: TripGraphState) -> dict[str, Any]:
         metadata = state.get("metadata", {})
         trip_id = str(metadata.get("trip_id", ""))
+        plan = state["final_plan"].model_copy(deep=True)
+        status = state.get("status", "completed")
         saved = False
-        if trip_id and state.get("final_plan"):
+        if trip_id:
             saved = await self.persistence.save_trip(
                 trip_id=trip_id,
                 user_id=state["request"].user_id,
                 request=state["request"].model_dump(mode="json"),
-                plan=state["final_plan"].model_dump(mode="json"),
-                status=state.get("status", "completed"),
+                plan=plan.model_dump(mode="json"),
+                status=status,
             )
         if saved:
             await self.persistence.save_workflow_trace(
                 trip_id, state["request"].user_id, state.get("trace_events", []), state.get("status", "completed")
             )
-            plan = state["final_plan"]
             await self.persistence.append_conversation_message(
                 state["request"].conversation_id,
                 state["request"].user_id,
@@ -470,8 +495,18 @@ class TripPlanningWorkflow:
                 f"已生成 {plan.city} 行程：{plan.overall_suggestions}",
                 {"trip_id": trip_id, "status": state.get("status", "completed")},
             )
-        warnings = [] if saved else ["持久化基础设施不可用，本次行程仅保留在当前会话。"]
-        return {"warnings": warnings, "metadata": {**metadata, "persisted": saved}}
+        warnings: list[str] = []
+        if not saved:
+            warning = "持久化基础设施不可用，本次行程仅保留在当前会话。"
+            warnings.append(warning)
+            plan.warnings = list(dict.fromkeys([*plan.warnings, warning]))
+            status = "degraded"
+        return {
+            "final_plan": plan,
+            "status": status,
+            "warnings": warnings,
+            "metadata": {**metadata, "persisted": saved},
+        }
 
     @staticmethod
     def initial_state(request: TripRequest, trip_id: str = "") -> TripGraphState:
@@ -501,8 +536,6 @@ class TripPlanningWorkflow:
             self.initial_state(request, thread_id), config=config, stream_mode="updates"
         ):
             for node_name, node_update in update.items():
-                if node_name == "persist_plan":
-                    continue
                 progress, message = NODE_PROGRESS.get(node_name, (0, node_name))
                 event: dict[str, Any] = {
                     "event": "progress",
@@ -513,8 +546,9 @@ class TripPlanningWorkflow:
                 }
                 if isinstance(node_update, dict) and node_update.get("warnings"):
                     event["warnings"] = node_update["warnings"]
-                if node_name == "finalize_plan":
+                if node_name == "persist_plan":
                     event["event"] = "completed"
                     event["data"] = node_update["final_plan"].model_dump(mode="json")
                     event["status"] = node_update["status"]
+                    event["persisted"] = node_update.get("metadata", {}).get("persisted", False)
                 yield event

@@ -87,6 +87,27 @@
               </a-form-item>
             </a-col>
           </a-row>
+          <a-row :gutter="24" style="margin-top: 12px">
+            <a-col :span="8">
+              <a-form-item name="traveler_count" label="出行人数">
+                <a-input-number v-model:value="formData.traveler_count" :min="1" :max="20" size="large" style="width: 100%" />
+              </a-form-item>
+            </a-col>
+            <a-col :span="8">
+              <a-form-item name="budget_total" label="总预算上限（元）">
+                <a-input-number v-model:value="formData.budget_total" :min="0" :max="1000000" size="large" style="width: 100%" placeholder="可选" />
+              </a-form-item>
+            </a-col>
+            <a-col :span="8">
+              <a-form-item name="pace" label="行程节奏">
+                <a-select v-model:value="formData.pace" size="large">
+                  <a-select-option value="relaxed">宽松</a-select-option>
+                  <a-select-option value="balanced">均衡</a-select-option>
+                  <a-select-option value="intensive">紧凑</a-select-option>
+                </a-select>
+              </a-form-item>
+            </a-col>
+          </a-row>
         </div>
 
         <!-- 第二步:偏好设置 -->
@@ -242,7 +263,10 @@ const formData = reactive<Omit<TripFormData, 'start_date' | 'end_date'> & { star
   transportation: '公共交通',
   accommodation: '经济型酒店',
   preferences: [],
-  free_text_input: ''
+  free_text_input: '',
+  traveler_count: 1,
+  budget_total: undefined,
+  pace: 'balanced'
 })
 
 // 监听日期变化,自动计算旅行天数
@@ -281,6 +305,9 @@ const handleSubmit = async () => {
       accommodation: formData.accommodation,
       preferences: formData.preferences,
       free_text_input: formData.free_text_input,
+      traveler_count: formData.traveler_count,
+      budget_total: formData.budget_total,
+      pace: formData.pace,
       user_id: getOrCreateUserId(),
       conversation_id: getOrCreateConversationId()
     }

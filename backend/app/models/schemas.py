@@ -17,6 +17,11 @@ class TripRequest(BaseModel):
     accommodation: str = Field(..., description="住宿偏好", examples=["经济型酒店"])
     preferences: list[str] = Field(default_factory=list, description="旅行偏好标签")
     free_text_input: Optional[str] = Field(default="", description="额外要求")
+    traveler_count: int = Field(default=1, ge=1, le=20, description="出行人数")
+    budget_total: Optional[int] = Field(default=None, ge=0, le=1_000_000, description="总预算上限（元）")
+    pace: Literal["relaxed", "balanced", "intensive"] = Field(
+        default="balanced", description="行程节奏：宽松、均衡或紧凑"
+    )
     user_id: Optional[str] = Field(
         default=None, min_length=1, max_length=128,
         description="前端匿名设备标识；用于持久偏好，不包含手机号或身份信息",
@@ -181,6 +186,8 @@ class Budget(BaseModel):
     total_meals: int = Field(default=0, ge=0)
     total_transportation: int = Field(default=0, ge=0)
     total: int = Field(default=0, ge=0)
+    price_basis: Literal["verified", "estimated", "partial", "unknown"] = "estimated"
+    notes: list[str] = Field(default_factory=list)
 
 
 class TripPlan(BaseModel):

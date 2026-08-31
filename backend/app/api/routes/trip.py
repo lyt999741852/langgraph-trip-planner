@@ -1,5 +1,6 @@
 """旅行规划 API。"""
 
+import asyncio
 import json
 import uuid
 
@@ -12,6 +13,16 @@ from ...services.persistence_service import get_persistence_service
 from ...models.schemas import TripPlanResponse, TripRequest, TripVersionCreateRequest
 
 router = APIRouter(prefix="/trip", tags=["旅行规划"])
+
+
+def _failure_event(exc: Exception) -> dict[str, object]:
+    event = getattr(exc, "workflow_trace_event", None)
+    if isinstance(event, dict):
+        return event
+    return {
+        "node": "workflow", "success": False,
+        "error_type": type(exc).__name__, "duration_ms": 0,
+    }
 
 
 def _request_memory_text(request: TripRequest) -> str:
@@ -49,12 +60,12 @@ async def plan_trip(request: TripRequest):
         )
     except PlanningWorkflowError as exc:
         await get_persistence_service().save_workflow_trace(
-            trip_id, request.user_id, [{"node": "workflow", "success": False, "error_type": type(exc).__name__, "duration_ms": 0}], "failed"
+            trip_id, request.user_id, [_failure_event(exc)], "failed"
         )
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except Exception as exc:
         await get_persistence_service().save_workflow_trace(
-            trip_id, request.user_id, [{"node": "workflow", "success": False, "error_type": type(exc).__name__, "duration_ms": 0}], "failed"
+            trip_id, request.user_id, [_failure_event(exc)], "failed"
         )
         raise HTTPException(status_code=502, detail=f"旅行规划工作流执行失败：{exc}") from exc
 
@@ -87,7 +98,7 @@ async def plan_trip_stream(request: TripRequest):
                 }
         except Exception as exc:
             await get_persistence_service().save_workflow_trace(
-                trip_id, request.user_id, [{"node": "workflow", "success": False, "error_type": type(exc).__name__, "duration_ms": 0}], "failed"
+                trip_id, request.user_id, [_failure_event(exc)], "failed"
             )
             payload = {
                 "event": "error",
@@ -109,7 +120,9 @@ async def health_check():
             "service": "trip-planner",
             "workflow": planner.name,
             "graph_nodes": planner.graph_nodes(),
-            "mcp_tools": planner.workflow.amap_service.available_tool_names(),
+            "mcp_tools": await asyncio.to_thread(
+                planner.workflow.amap_service.available_tool_names
+            ),
             "infrastructure": infrastructure,
         }
     except Exception as exc:

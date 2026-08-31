@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import time
 import uuid
 from datetime import datetime, timezone
 from typing import Any
@@ -44,6 +45,8 @@ class PersistenceService:
         self._redis: Redis | None = None
         self._mongo_ready: bool | None = None
         self._redis_ready: bool | None = None
+        self._mongo_last_check = 0.0
+        self._redis_last_check = 0.0
 
     def _mongo_db(self):
         if self._mongo is None:
@@ -58,8 +61,13 @@ class PersistenceService:
         return self._redis
 
     def _ensure_mongo_sync(self) -> bool:
-        if self._mongo_ready is False:
+        now = time.monotonic()
+        if (
+            self._mongo_ready is False
+            and now - self._mongo_last_check < settings.infrastructure_recheck_seconds
+        ):
             return False
+        self._mongo_last_check = now
         try:
             db = self._mongo_db()
             db.command("ping")
@@ -81,8 +89,13 @@ class PersistenceService:
             return False
 
     def _ensure_redis_sync(self) -> bool:
-        if self._redis_ready is False:
+        now = time.monotonic()
+        if (
+            self._redis_ready is False
+            and now - self._redis_last_check < settings.infrastructure_recheck_seconds
+        ):
             return False
+        self._redis_last_check = now
         try:
             self._redis_client().ping()
             self._redis_ready = True

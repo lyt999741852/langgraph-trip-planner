@@ -31,3 +31,10 @@ def test_trip_request_rejects_inconsistent_days():
 def test_trip_request_rejects_reversed_dates():
     with pytest.raises(ValidationError, match="结束日期不能早于开始日期"):
         valid_request(start_date="2026-06-04")
+
+
+def test_trip_request_accepts_explicit_budget_party_and_pace():
+    request = valid_request(traveler_count=3, budget_total=5000, pace="relaxed")
+    assert request.traveler_count == 3
+    assert request.budget_total == 5000
+    assert request.pace == "relaxed"

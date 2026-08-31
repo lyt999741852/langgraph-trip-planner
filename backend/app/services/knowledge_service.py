@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from datetime import datetime, timezone
 from typing import Any
 
@@ -25,6 +26,7 @@ class KnowledgeService:
         self.index = index or settings.elasticsearch_index
         self._client: Elasticsearch | None = None
         self._ready: bool | None = None
+        self._last_check = 0.0
 
     def _get_client(self) -> Elasticsearch:
         if self._client is None:
@@ -32,8 +34,13 @@ class KnowledgeService:
         return self._client
 
     def _ensure_sync(self) -> bool:
-        if self._ready is False:
+        now = time.monotonic()
+        if (
+            self._ready is False
+            and now - self._last_check < settings.infrastructure_recheck_seconds
+        ):
             return False
+        self._last_check = now
         try:
             client = self._get_client()
             if not client.ping():

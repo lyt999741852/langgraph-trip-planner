@@ -1,5 +1,7 @@
 """地图服务API路由"""
 
+import asyncio
+
 from fastapi import APIRouter, HTTPException, Query
 from typing import Optional
 from ...models.schemas import (
@@ -41,7 +43,7 @@ async def search_poi(
         service = get_amap_service()
 
         # 搜索POI
-        pois = service.search_poi(keywords, city, citylimit)
+        pois = await asyncio.to_thread(service.search_poi, keywords, city, citylimit)
 
         return POISearchResponse(
             success=True,
@@ -80,7 +82,7 @@ async def get_weather(
         service = get_amap_service()
 
         # 查询天气
-        weather_info = service.get_weather(city)
+        weather_info = await asyncio.to_thread(service.get_weather, city)
 
         return WeatherResponse(
             success=True,
@@ -117,12 +119,13 @@ async def plan_route(request: RouteRequest):
         service = get_amap_service()
 
         # 规划路线
-        route_info = service.plan_route(
+        route_info = await asyncio.to_thread(
+            service.plan_route,
             origin_address=request.origin_address,
             destination_address=request.destination_address,
             origin_city=request.origin_city,
             destination_city=request.destination_city,
-            route_type=request.route_type
+            route_type=request.route_type,
         )
 
         return RouteResponse(
@@ -153,7 +156,9 @@ async def health_check():
         return {
             "status": "healthy",
             "service": "map-service",
-            "mcp_tools_count": len(service.available_tool_names())
+            "mcp_tools_count": len(
+                await asyncio.to_thread(service.available_tool_names)
+            )
         }
     except Exception as e:
         raise HTTPException(

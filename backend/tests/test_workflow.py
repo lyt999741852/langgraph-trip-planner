@@ -50,8 +50,7 @@ class FakeLLM:
     def __init__(self, first_plan_is_invalid=False):
         self.first_plan_is_invalid = first_plan_is_invalid
 
-    def invoke(self, messages, **kwargs):
-        system = messages[0]["content"]
+    async def complete(self, system, user_prompt, *, json_mode=False):
         if "旅行研究员" in system or "旅行研究" in system:
             return "故宫与酒店均位于北京核心区域。"
         if "旅行计划审计员" in system:
@@ -73,7 +72,7 @@ class FakeLLM:
                 "hotel": {
                     "name": "北京测试酒店", "address": "东城区1号",
                     "location": {"longitude": 116.41, "latitude": 39.91},
-                    "estimated_cost": 300
+                    "estimated_cost": 300, "poi_id": "H1"
                 },
                 "attractions": [{
                     "name": attraction_name, "address": "景山前街4号",
@@ -92,6 +91,44 @@ class FakeLLM:
         }
 
 
+class FakeKnowledgeService:
+    async def search(self, query, city="", size=6):
+        return []
+
+
+class FakePersistenceService:
+    def __init__(self, save_succeeds=True):
+        self.save_succeeds = save_succeeds
+        self.saved_trip_ids = []
+
+    async def get_profile(self, user_id):
+        return {}
+
+    async def get_conversation_context(self, conversation_id, user_id, limit=12):
+        return []
+
+    async def save_trip(self, trip_id, user_id, request, plan, status):
+        self.saved_trip_ids.append(trip_id)
+        return self.save_succeeds
+
+    async def save_workflow_trace(self, trip_id, user_id, events, status):
+        return True
+
+    async def append_conversation_message(
+        self, conversation_id, user_id, role, content, metadata=None
+    ):
+        return True
+
+
+def make_workflow(*, llm=None, persistence=None):
+    return TripPlanningWorkflow(
+        amap_service=FakeAmapService(),
+        llm=llm or FakeLLM(),
+        persistence=persistence or FakePersistenceService(),
+        knowledge=FakeKnowledgeService(),
+    )
+
+
 def make_request():
     return TripRequest(
         city="北京", start_date="2026-06-01", end_date="2026-06-01", travel_days=1,
@@ -101,20 +138,23 @@ def make_request():
 
 def test_graph_runs_parallel_research_and_recalculates_budget():
     service = FakeAmapService()
-    workflow = TripPlanningWorkflow(amap_service=service, llm=FakeLLM())
+    workflow = TripPlanningWorkflow(
+        amap_service=service,
+        llm=FakeLLM(),
+        persistence=FakePersistenceService(),
+        knowledge=FakeKnowledgeService(),
+    )
     state = asyncio.run(workflow.run(make_request(), trip_id="parallel-test"))
 
     starts = [timestamp for _, timestamp in service.started[:3]]
     assert max(starts) - min(starts) < 0.04
-    assert state["final_plan"].budget.total == 510
+    assert state["final_plan"].budget.total == 150
     assert len(state["final_plan"].sources) == 3
     assert "validate_request" in workflow.graph.get_graph().nodes
 
 
 def test_audit_routes_invalid_plan_back_to_revision():
-    workflow = TripPlanningWorkflow(
-        amap_service=FakeAmapService(), llm=FakeLLM(first_plan_is_invalid=True)
-    )
+    workflow = make_workflow(llm=FakeLLM(first_plan_is_invalid=True))
     state = asyncio.run(workflow.run(make_request(), trip_id="revision-test"))
     assert state["revision_count"] == 1
     assert state["final_plan"].days[0].attractions[0].name == "故宫博物院"
@@ -122,7 +162,8 @@ def test_audit_routes_invalid_plan_back_to_revision():
 
 
 def test_stream_exposes_real_graph_nodes():
-    workflow = TripPlanningWorkflow(amap_service=FakeAmapService(), llm=FakeLLM())
+    persistence = FakePersistenceService()
+    workflow = make_workflow(persistence=persistence)
 
     async def collect():
         return [event async for event in workflow.stream(make_request(), trip_id="stream-test")]
@@ -132,3 +173,20 @@ def test_stream_exposes_real_graph_nodes():
     assert {"search_attractions", "search_hotels", "query_weather", "audit_plan"} <= nodes
     assert events[-1]["event"] == "completed"
     assert events[-1]["data"]["city"] == "北京"
+    assert events[-1]["node"] == "persist_plan"
+    assert events[-1]["persisted"] is True
+    assert persistence.saved_trip_ids == ["stream-test"]
+
+
+def test_stream_reports_degraded_when_persistence_fails():
+    workflow = make_workflow(persistence=FakePersistenceService(save_succeeds=False))
+
+    async def collect():
+        return [event async for event in workflow.stream(make_request(), trip_id="no-db")]
+
+    events = asyncio.run(collect())
+    completed = events[-1]
+    assert completed["event"] == "completed"
+    assert completed["persisted"] is False
+    assert completed["status"] == "degraded"
+    assert any("仅保留在当前会话" in item for item in completed["data"]["warnings"])
